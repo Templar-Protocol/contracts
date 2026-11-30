@@ -74,6 +74,7 @@ Use this section as an execution checklist: read the local docs first, preserve 
 
 ## Working Norms
 
+- **Check open PRs first (including drafts).** Before coding, planning, or reviewing overlapping changes, run `gh pr list --state open --limit 100 --json number,title,author,isDraft,headRefName,baseRefName` in this repo and coupled repos (`Templar-Protocol/templar-backend`, `Templar-Protocol/templar-frontend`, `Templar-Protocol/precept`, `Templar-Protocol/status`) when touching shared interfaces. If `gh` is unavailable, run `git fetch --prune && git branch -r` and note that PRs could not be listed. Stop and coordinate before duplicating an in-flight PR or building on code being retired.
 - Prefer small, targeted changes over broad refactors.
 - Never fully delete and recreate an existing file when editing. Apply small, in-place patches that preserve unaffected content.
 - Do not revert unrelated user changes in the worktree.
