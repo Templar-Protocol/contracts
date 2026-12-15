@@ -17,6 +17,13 @@ type ByteEncoding = [u8; 32];
 #[near(serializers = [borsh])]
 pub struct PublicKey(pub ByteEncoding);
 
+impl PublicKey {
+    /// Returns `true` if this key encodes a low-order Ed25519 torsion point.
+    pub fn is_small_order(&self) -> bool {
+        crate::encoding::ed25519::is_small_order_point(&self.0)
+    }
+}
+
 impl std::fmt::Display for PublicKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&StellarPublicKey(self.0), f)
