@@ -238,7 +238,9 @@ pub(super) async fn apply(ctx: CliContext, args: Apply) -> anyhow::Result<()> {
             .ok()
             .and_then(|key| key.as_str().map(ToOwned::to_owned))
             .unwrap_or_default();
-        ensure_granted_keys_are_yours(&file, &mine)?;
+        if !args.allow_foreign_full_access_key {
+            ensure_granted_keys_are_yours(&file, &mine)?;
+        }
     }
 
     if !args.yes {

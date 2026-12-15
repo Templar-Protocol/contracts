@@ -137,6 +137,19 @@ impl<C: HasNearClient> DispatchRead<account::GetAccessKey, C> for Dispatch {
 }
 
 #[async_trait]
+impl<C: HasNearClient> DispatchRead<account::ListFullAccessKeyHandles, C> for Dispatch {
+    async fn dispatch(
+        request: account::ListFullAccessKeyHandles,
+        ctx: C,
+    ) -> GatewayResult<Vec<String>> {
+        ctx.near_client()
+            .account()
+            .full_access_key_handles(request.account_id)
+            .await
+    }
+}
+
+#[async_trait]
 impl<C: HasNearClient> DispatchRead<account::ListAccessKeys, C> for Dispatch {
     async fn dispatch(
         request: account::ListAccessKeys,

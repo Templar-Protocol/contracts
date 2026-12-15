@@ -225,7 +225,11 @@ impl Authorization {
                 Signer::from_secret_key(*secret).context("build a signer from --secret-key")?
             }
             Mode::Keychain => {
-                let secret = super::keychain::find_secret_key(&account_id.0, network)
+                let secret = super::keychain::find_secret_key(
+                    &account_id.0,
+                    network,
+                    asserted_public_key.clone(),
+                )
                     .await
                     .context("find a usable key for this account in the OS keychain")?;
                 Signer::from_secret_key(secret).context("build a signer from the keychain key")?

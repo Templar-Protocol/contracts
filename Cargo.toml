@@ -68,6 +68,7 @@ base64 = "0.22.1"
 bip39 = { version = "2.2.2", features = ["zeroize"] }
 borsh = { version = "1.5", features = ["unstable__schema"] }
 bs58 = "0.5.1"
+sha3 = "0.10"
 byteorder = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.6.0", features = ["derive", "env"] }

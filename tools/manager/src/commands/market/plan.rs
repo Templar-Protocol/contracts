@@ -81,6 +81,10 @@ pub struct Apply {
     #[arg(long)]
     pub(crate) skip_abi_check: bool,
 
+    /// Allow granting a full-access key that differs from the signing key.
+    #[arg(long)]
+    pub(crate) allow_foreign_full_access_key: bool,
+
     #[command(flatten)]
     pub(crate) signer: SignerArgs,
 }
