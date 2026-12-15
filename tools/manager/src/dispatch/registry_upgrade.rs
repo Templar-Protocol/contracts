@@ -424,7 +424,7 @@ async fn check_signer(
         ctx.client
             .read(account::GetAccessKey {
                 account_id: signer_id.clone(),
-                public_key: (*signing_key).into(),
+                public_key: signing_key.clone().into(),
             })
             .await
             .map(|key| matches!(key.permission, ViewPermission::FullAccess))
@@ -521,7 +521,7 @@ async fn prepare(
             migrate_args: migrate_args.map(Base64Bytes),
         },
         signer_id: signer_id.clone(),
-        signing_key: *signing_key,
+        signing_key: signing_key.clone(),
         snapshot: reads.snapshot,
         limits: reads.limits,
     })

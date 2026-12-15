@@ -102,7 +102,7 @@ pub(super) async fn apply(ctx: CliContext, args: Apply) -> anyhow::Result<()> {
     );
     let public_key = authorization.public_key()?;
     anyhow::ensure!(
-        public_key == templar_gateway_types::primitive::PublicKey::from(plan.public_key),
+        public_key == templar_gateway_types::primitive::PublicKey::from(plan.public_key.clone()),
         "patch plan was reviewed for a different signing public key"
     );
     anyhow::ensure!(
@@ -119,7 +119,7 @@ pub(super) async fn apply(ctx: CliContext, args: Apply) -> anyhow::Result<()> {
             &plan.source_path,
             plan.spec.clone(),
             plan.signer_id.clone(),
-            plan.public_key,
+            plan.public_key.clone(),
             args.allow_unguarded,
             Some(&plan.restore),
             &mut reporter,
@@ -490,7 +490,7 @@ pub(super) async fn build(
             ),
         ),
     ));
-    let wire_size = signed_transaction_wire_size(&signer_id, public_key, &batch)?;
+    let wire_size = signed_transaction_wire_size(&signer_id, public_key.clone(), &batch)?;
     reporter.record(Check::new(
         "patch.tx_size",
         status(
@@ -524,7 +524,7 @@ pub(super) async fn build(
             spec,
             resolved,
             signer_id,
-            public_key,
+            public_key: public_key.clone(),
             patch_wasm_sha256,
             target_code_hash,
             state_digest,
@@ -720,9 +720,10 @@ fn signed_transaction_wire_size(
         .map(Action::try_from)
         .collect::<Result<Vec<_>, _>>()
         .context("convert patch actions")?;
-    let signature_len = match public_key {
+    let signature_len = match &public_key {
         PublicKey::ED25519(_) => 64,
         PublicKey::SECP256K1(_) => 65,
+        PublicKey::MLDSA65(_) => 3309,
     };
     let signature =
         near_api::types::Signature::from_parts(public_key.key_type(), &vec![0; signature_len])

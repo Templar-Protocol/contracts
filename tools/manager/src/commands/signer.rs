@@ -164,13 +164,13 @@ impl TryFrom<&SignerArgs> for Authorization {
         }
         let authorization = Self {
             account_id: args.account_id(),
-            asserted_public_key: args.public_key,
+            asserted_public_key: args.public_key.clone(),
             mode,
         };
         if let Mode::InProcess(secret) = &authorization.mode {
             ensure_asserted_key_is_held(
                 &authorization.account_id,
-                authorization.asserted_public_key,
+                authorization.asserted_public_key.clone(),
                 secret.public_key(),
             )?;
         }
@@ -200,7 +200,7 @@ impl Authorization {
             }
             Mode::Keychain => "--sign-with for writes that embed the signer's key",
         };
-        self.asserted_public_key
+        self.asserted_public_key.clone()
             .map(PublicKey::from)
             .ok_or_else(|| anyhow::anyhow!("--public-key is required with {required_with}"))
     }
@@ -237,7 +237,7 @@ impl Authorization {
             .await
             .context("ask the signing backend which key it will sign with")?;
         // An external backend can only be checked once it says which key it holds.
-        ensure_asserted_key_is_held(&account_id, asserted_public_key, public_key)?;
+        ensure_asserted_key_is_held(&account_id, asserted_public_key.clone(), public_key.clone())?;
 
         let pooled = PooledSigner::from_signer(account_id, signer)
             .await

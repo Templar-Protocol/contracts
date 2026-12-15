@@ -147,7 +147,7 @@ pub(super) async fn propose(ctx: CliContext, args: Propose) -> anyhow::Result<()
     let payload = SignablePayload::build(BuildInputs {
         kind: args.kind,
         planned,
-        public_key,
+        public_key: public_key.clone(),
         nonce,
         block,
         valid_for_blocks,
@@ -258,7 +258,7 @@ async fn installed_derived_key(
     controlled: &AccountId,
 ) -> anyhow::Result<(PublicKey, u64)> {
     let public_key = derived_public_key(ctx, mpc_contract_id, key_type, dao, path).await?;
-    let next_nonce = full_access_next_nonce(ctx, controlled, public_key)
+    let next_nonce = full_access_next_nonce(ctx, controlled, public_key.clone())
         .await?
         .with_context(|| {
             format!(
@@ -281,7 +281,7 @@ async fn full_access_next_nonce(
         .client
         .read(account::GetAccessKey {
             account_id: account.clone(),
-            public_key: public_key.into(),
+            public_key: public_key.clone().into(),
         })
         .await
     {
@@ -454,7 +454,7 @@ async fn signed_payload(
         match SignatureResponse::deserialize(value)
             .context("decode the MPC's response")
             .and_then(SignatureResponse::into_signature)
-            .and_then(|signature| review.payload.sign(signature, output.derived_public_key))
+            .and_then(|signature| review.payload.sign(signature, &output.derived_public_key))
         {
             Ok(signed) => return Ok(signed),
             Err(error) => last_error = Some(error),
@@ -578,7 +578,7 @@ async fn review(ctx: &CliContext, args: &ReviewArgs) -> anyhow::Result<Review> {
         request.path
     );
     let key_next_nonce =
-        full_access_next_nonce(ctx, &payload.signer_id, derived_public_key).await?;
+        full_access_next_nonce(ctx, &payload.signer_id, derived_public_key.clone()).await?;
 
     Ok(Review {
         output: ReviewOutput {

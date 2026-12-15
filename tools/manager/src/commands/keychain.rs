@@ -32,7 +32,7 @@ pub(crate) async fn find_secret_key(
 
     for public_key in &full_access_keys {
         if let Some(secret_key) =
-            read_secret_key(&network.network_name, account_id, *public_key).await?
+            read_secret_key(&network.network_name, account_id, public_key.clone()).await?
         {
             return Ok(secret_key);
         }
@@ -49,7 +49,7 @@ pub(crate) async fn find_secret_key(
 fn entry(
     network_name: &str,
     account_id: &AccountId,
-    public_key: PublicKey,
+    public_key: &PublicKey,
 ) -> keyring::Result<keyring::Entry> {
     keyring::Entry::new(
         &format!("near-{network_name}-{account_id}"),
@@ -64,7 +64,7 @@ async fn read_secret_key(
     account_id: &AccountId,
     public_key: PublicKey,
 ) -> anyhow::Result<Option<SecretKey>> {
-    let entry = entry(network_name, account_id, public_key)
+    let entry = entry(network_name, account_id, &public_key)
         .with_context(|| format!("open the keychain entry for {account_id}:{public_key}"))?;
     // Blocks on the OS prompt when the keychain is locked.
     let stored = tokio::task::spawn_blocking(move || entry.get_password())
@@ -100,6 +100,7 @@ mod tests {
 
     use keyring::credential::{Credential, CredentialApi, CredentialBuilderApi};
     use near_api::signer::{keystore::KeystoreSigner, SignerTrait as _};
+    use near_api::types::crypto::secret_key::MlDsa65SecretKey;
 
     use super::*;
 
@@ -182,7 +183,7 @@ mod tests {
             public_key: secret_key.public_key(),
             private_key: secret_key.clone(),
         };
-        entry(network_name, account_id, secret_key.public_key())
+        entry(network_name, account_id, &secret_key.public_key())
             .expect("open entry")
             .set_password(&serde_json::to_string(&pair).expect("serialize key pair"))
             .expect("store key pair");
@@ -225,6 +226,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reads_a_stored_ml_dsa_key() {
+        use_shared_store();
+        let account_id: AccountId = "pqc-stored.testnet".parse().expect("valid account");
+        let secret_key = SecretKey::MLDSA65(MlDsa65SecretKey::from_seed(&[7; 32]));
+        store("testnet", &account_id, &secret_key);
+
+        let read = read_secret_key("testnet", &account_id, secret_key.public_key())
+            .await
+            .expect("readable")
+            .expect("present");
+
+        assert_eq!(read, secret_key);
+        assert!(matches!(read, SecretKey::MLDSA65(_)));
+    }
+
+    #[tokio::test]
     async fn a_missing_entry_is_a_miss_not_an_error() {
         use_shared_store();
         let account_id: AccountId = "missing.testnet".parse().expect("valid account");
@@ -247,7 +264,7 @@ mod tests {
             public_key: expected.public_key(),
             private_key: generated_secret_key(),
         };
-        entry("testnet", &account_id, expected.public_key())
+        entry("testnet", &account_id, &expected.public_key())
             .expect("open entry")
             .set_password(&serde_json::to_string(&held).expect("serialize key pair"))
             .expect("store key pair");
@@ -266,7 +283,7 @@ mod tests {
         let account_id: AccountId = "malformed.testnet".parse().expect("valid account");
         let public_key = generated_secret_key().public_key();
         let stored = r#"{"public_key":"x","private_key":"ed25519:leaked"}"#;
-        entry("testnet", &account_id, public_key)
+        entry("testnet", &account_id, &public_key)
             .expect("open entry")
             .set_password(stored)
             .expect("store garbage");

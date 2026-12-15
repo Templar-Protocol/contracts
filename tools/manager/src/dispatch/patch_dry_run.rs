@@ -71,7 +71,7 @@ pub(super) async fn dry_run(ctx: CliContext, args: DryRun) -> Result<()> {
         &plan.source_path,
         plan.spec.clone(),
         plan.signer_id.clone(),
-        plan.public_key,
+        plan.public_key.clone(),
         args.allow_unguarded,
         Some(&plan.restore),
         &mut reporter,
@@ -88,7 +88,7 @@ pub(super) async fn dry_run(ctx: CliContext, args: DryRun) -> Result<()> {
     let secret_key = setup_account(
         &local_network,
         &plan.spec.account_id,
-        Some(&plan.public_key),
+        Some(&plan.public_key.clone()),
         &built.state,
     )
     .await?;

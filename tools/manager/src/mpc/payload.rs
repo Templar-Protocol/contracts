@@ -190,15 +190,15 @@ impl SignablePayload {
     /// `public_key` — the derived key the proposal names — and that the bytes
     /// name that same key, since the chain checks the signature against the
     /// embedded one.
-    pub fn sign(&self, signature: Signature, public_key: PublicKey) -> anyhow::Result<Signed> {
+    pub fn sign(&self, signature: Signature, public_key: &PublicKey) -> anyhow::Result<Signed> {
         let hash = CryptoHash(self.hash()?);
         anyhow::ensure!(
-            signature.verify(hash, public_key),
+            signature.verify(hash, public_key.clone()),
             "the MPC signature does not verify against the derived key {public_key} over hash {hash}"
         );
         let embedded_key = |embedded: PublicKey| {
             anyhow::ensure!(
-                embedded == public_key,
+                embedded == *public_key,
                 "the payload is built for key {embedded}, not the derived key {public_key}"
             );
             Ok(())
@@ -206,7 +206,7 @@ impl SignablePayload {
         match self {
             Self::DelegateAction { bytes } => {
                 let delegate_action = delegate_action(bytes)?;
-                embedded_key(delegate_action.public_key)?;
+                embedded_key(delegate_action.public_key.clone())?;
                 let signed = SignedDelegateAction {
                     delegate_action,
                     signature,
@@ -215,7 +215,7 @@ impl SignablePayload {
             }
             Self::Transaction { bytes } => {
                 let transaction = transaction_v0(bytes)?;
-                embedded_key(transaction.public_key)?;
+                embedded_key(transaction.public_key.clone())?;
                 Ok(Signed::Transaction(SignedTransaction::new(
                     signature,
                     Transaction::V0(transaction),
@@ -333,7 +333,7 @@ mod tests {
         let signature = secret.sign(CryptoHash(payload.hash().expect("hash")));
 
         match payload
-            .sign(signature, secret.public_key())
+            .sign(signature, &secret.public_key())
             .expect("verifies")
         {
             Signed::DelegateAction(input) => {
@@ -354,7 +354,7 @@ mod tests {
         let payload = build(kind, embedded.public_key());
         let signature = signer.sign(CryptoHash(payload.hash().expect("hash")));
         let error = payload
-            .sign(signature, signer.public_key())
+            .sign(signature, &signer.public_key())
             .expect_err("embedded key differs");
         assert!(error.to_string().contains("built for key"), "{error}");
     }
@@ -365,7 +365,7 @@ mod tests {
         let other = near_api::signer::generate_secret_key().expect("key");
         let payload = build(PayloadKind::DelegateAction, secret.public_key());
         let signature = other.sign(CryptoHash(payload.hash().expect("hash")));
-        assert!(payload.sign(signature, secret.public_key()).is_err());
+        assert!(payload.sign(signature, &secret.public_key()).is_err());
     }
 
     #[test]
@@ -375,7 +375,7 @@ mod tests {
         let Signed::DelegateAction(signed) = inner
             .sign(
                 secret.sign(CryptoHash(inner.hash().expect("hash"))),
-                secret.public_key(),
+                &secret.public_key(),
             )
             .expect("signs")
         else {

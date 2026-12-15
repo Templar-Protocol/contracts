@@ -15,7 +15,7 @@ sha2.workspace = true
 templar-contract-artifacts = { workspace = true, features = ["fetch"] }
 wasmparser = { version = "0.244.0", default-features = false, features = ["std"] }
 tokio = { workspace = true, features = ["rt"] }
-zstd = "0.13.3"
+zstd = "0.14.3"
 borsh.workspace = true
 near-account-id = { workspace = true, features = ["serde", "schemars"] }
 near-api.workspace = true

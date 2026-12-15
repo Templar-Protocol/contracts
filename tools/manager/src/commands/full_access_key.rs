@@ -28,7 +28,7 @@ impl FullAccessKeyArgs {
             keys.push(signer_public_key()?);
         }
         for key in &self.with_full_access_key {
-            let key = PublicKey::from(*key);
+            let key = PublicKey::from(key.clone());
             if !keys.contains(&key) {
                 keys.push(key);
             }
