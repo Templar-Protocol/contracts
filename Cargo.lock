@@ -4771,6 +4771,7 @@ checksum = "3944cf8cf766b40e2a1a333ee5e9b563f854d5fa49d6a8ca2764e97c6eddb214"
 dependencies = [
  "ctutils",
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -5978,6 +5979,7 @@ dependencies = [
  "pkcs8 0.11.0",
  "shake",
  "signature 3.0.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -6055,6 +6057,7 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -6126,7 +6129,7 @@ dependencies = [
 [[package]]
 name = "near-api"
 version = "0.8.7"
-source = "git+https://github.com/Megha-Dev-19/near-api-rs?rev=470a268d7b33f70d9fb5d561ba20581032935a6a#470a268d7b33f70d9fb5d561ba20581032935a6a"
+source = "git+https://github.com/Templar-Protocol/near-api-rs?rev=31614fa0956bb3f1148b7a23e2fb7187c38101b3#31614fa0956bb3f1148b7a23e2fb7187c38101b3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6152,7 +6155,7 @@ dependencies = [
 [[package]]
 name = "near-api-types"
 version = "0.8.7"
-source = "git+https://github.com/Megha-Dev-19/near-api-rs?rev=470a268d7b33f70d9fb5d561ba20581032935a6a#470a268d7b33f70d9fb5d561ba20581032935a6a"
+source = "git+https://github.com/Templar-Protocol/near-api-rs?rev=31614fa0956bb3f1148b7a23e2fb7187c38101b3#31614fa0956bb3f1148b7a23e2fb7187c38101b3"
 dependencies = [
  "base64 0.22.1",
  "borsh 1.6.1",
@@ -6170,7 +6173,9 @@ dependencies = [
  "serde_json",
  "serde_with",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.18",
+ "zeroize",
 ]
 
 [[package]]

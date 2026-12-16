@@ -96,10 +96,11 @@ keyring = { version = "3.6.3", default-features = false }
 libfuzzer-sys = "0.4"
 moka = { version = "0.12.10", features = ["future", "sync"] }
 near-account-id = "2.6"
-# ML-DSA-65 signing from upstream PR near/near-api-rs#155 (based on v0.8.7)
-# until an upstream crates.io release ships ML-DSA-65 support.
-near-api = { git = "https://github.com/Megha-Dev-19/near-api-rs", rev = "470a268d7b33f70d9fb5d561ba20581032935a6a" }
-near-api-types = { git = "https://github.com/Megha-Dev-19/near-api-rs", rev = "470a268d7b33f70d9fb5d561ba20581032935a6a" }
+# Org mirror of upstream PR near/near-api-rs#155 (470a268d, based on v0.8.7)
+# plus ML-DSA-65 ZeroizeOnDrop / constant-time PartialEq / bounded bs58
+# hardening (31614fa0), until an upstream crates.io release ships ML-DSA-65.
+near-api = { git = "https://github.com/Templar-Protocol/near-api-rs", rev = "31614fa0956bb3f1148b7a23e2fb7187c38101b3" }
+near-api-types = { git = "https://github.com/Templar-Protocol/near-api-rs", rev = "31614fa0956bb3f1148b7a23e2fb7187c38101b3" }
 near-chain-configs = "0.34.7"
 near-contract-standards = "5.25"
 near-crypto = "0.34.7"
