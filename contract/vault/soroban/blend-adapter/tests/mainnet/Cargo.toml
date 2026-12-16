@@ -1,0 +1,15 @@
+[package]
+name = "blend-adapter-replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Run the Protocol 30 host separately from the contract's SDK 25 workspace.
+[workspace]
+
+[dev-dependencies]
+kanatoko = { version = "30.1.1", features = ["capture"] }
+
+[[test]]
+name = "total_assets"
+path = "total_assets.rs"
