@@ -616,8 +616,9 @@ fn target_status(release: &ArtifactRelease, source: RegistryVersion) -> Status {
 }
 
 fn holds_full_access(snapshot: &StateSnapshot, signing_key: &near_api::types::PublicKey) -> bool {
+    let target_handle = crate::commands::keychain::AccessKeyHandle::from_public_key(signing_key);
     snapshot.access_keys.iter().any(|(held, access)| {
-        held == signing_key && matches!(access.permission, AccessKeyPermission::FullAccess)
+        *held == target_handle && matches!(access.permission, AccessKeyPermission::FullAccess)
     })
 }
 
@@ -1130,6 +1131,8 @@ mod tests {
     }
 
     fn snapshot(entry_bytes: &[usize]) -> StateSnapshot {
+        use crate::commands::keychain::AccessKeyHandle;
+
         StateSnapshot {
             amount: NearToken::from_near(10),
             locked: NearToken::from_yoctonear(0),
@@ -1137,8 +1140,14 @@ mod tests {
             contract: AccountContract::Local(CryptoHash::default()),
             code: vec![0; 200_000],
             access_keys: vec![
-                (key("full"), full_access()),
-                (key("function-call"), function_call_access()),
+                (
+                    AccessKeyHandle::from_public_key(&key("full")),
+                    full_access(),
+                ),
+                (
+                    AccessKeyHandle::from_public_key(&key("function-call")),
+                    function_call_access(),
+                ),
             ],
             entries: entry_bytes
                 .iter()
@@ -1216,10 +1225,20 @@ mod tests {
 
     #[test]
     fn a_self_owned_registry_signs_with_one_of_its_full_access_keys() {
-        let state = snapshot(&[]);
+        use crate::commands::keychain::AccessKeyHandle;
+        use near_api::types::crypto::secret_key::{MlDsa65SecretKey, SecretKey};
+
+        let mut state = snapshot(&[]);
         assert!(holds_full_access(&state, &key("full")));
         assert!(!holds_full_access(&state, &key("function-call")));
         assert!(!holds_full_access(&state, &key("stranger")));
+
+        let ml_key = SecretKey::MLDSA65(MlDsa65SecretKey::from_seed(&[5; 32])).public_key();
+        assert!(!holds_full_access(&state, &ml_key));
+        state
+            .access_keys
+            .push((AccessKeyHandle::from_public_key(&ml_key), full_access()));
+        assert!(holds_full_access(&state, &ml_key));
     }
 
     #[rstest]

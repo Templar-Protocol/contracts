@@ -7,7 +7,7 @@ use templar_gateway_core::{
     GatewayError, {DispatchRead, GatewayResult, HasNearClient, OperationPlan, PlanWrite},
 };
 use templar_gateway_methods_spec::account;
-use templar_gateway_types::{Base64Bytes, ContractMethodName};
+use templar_gateway_types::{Base64Bytes, ContractMethodName, NearToken};
 
 use crate::Dispatch;
 
@@ -92,6 +92,16 @@ impl<C: HasNearClient> DispatchRead<account::Get, C> for Dispatch {
 }
 
 #[async_trait]
+impl<C: HasNearClient> DispatchRead<account::GetSpendableBalance, C> for Dispatch {
+    async fn dispatch(request: account::GetSpendableBalance, ctx: C) -> GatewayResult<NearToken> {
+        ctx.near_client()
+            .account()
+            .spendable_balance(request.account_id)
+            .await
+    }
+}
+
+#[async_trait]
 impl<C: HasNearClient> DispatchRead<account::GetCode, C> for Dispatch {
     async fn dispatch(request: account::GetCode, ctx: C) -> GatewayResult<Base64Bytes> {
         ctx.near_client().contract(request.account_id).code().await
@@ -133,19 +143,6 @@ impl<C: HasNearClient> DispatchRead<account::GetAccessKey, C> for Dispatch {
             nonce: key.nonce.0,
             permission: permission_view(key.permission)?,
         })
-    }
-}
-
-#[async_trait]
-impl<C: HasNearClient> DispatchRead<account::ListFullAccessKeyHandles, C> for Dispatch {
-    async fn dispatch(
-        request: account::ListFullAccessKeyHandles,
-        ctx: C,
-    ) -> GatewayResult<Vec<String>> {
-        ctx.near_client()
-            .account()
-            .full_access_key_handles(request.account_id)
-            .await
     }
 }
 

@@ -516,8 +516,11 @@ async fn requires_sandbox_mpc_proposal_is_relayed_end_to_end(
         account::AccessKeyPermission::FullAccess
     );
     // Derivation, not lookup: another caller or path is another key.
-    assert_ne!(f.derived_key(&f.dao, "other").await?, mpc_key.clone());
-    assert_ne!(f.derived_key(&f.proposer.0, &default_path).await?, mpc_key.clone());
+    assert_ne!(&f.derived_key(&f.dao, "other").await?, &mpc_key);
+    assert_ne!(
+        &f.derived_key(&f.proposer.0, &default_path).await?,
+        &mpc_key
+    );
 
     // The plain key commands, on the same account, with a function-call key.
     let restricted_key = near_api::signer::generate_secret_key()?.public_key();

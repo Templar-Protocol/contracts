@@ -1,3 +1,5 @@
+use templar_gateway_types::NearToken;
+
 use crate::{client::NearClient, GatewayError, GatewayResult, ReadNear};
 
 #[derive(Clone, Copy)]
@@ -11,6 +13,21 @@ impl AccountClient<'_> {
         account_id: near_account_id::AccountId,
     ) -> GatewayResult<near_api::types::account::Account> {
         <NearClient as ReadNear>::view_account(self.inner, account_id).await
+    }
+
+    /// Liquid NEAR remaining after storage backing not covered by locked stake.
+    pub async fn spendable_balance(
+        &self,
+        account_id: near_account_id::AccountId,
+    ) -> GatewayResult<NearToken> {
+        let account = self.get(account_id).await?;
+        let byte_cost = self.inner.chain().storage_byte_cost().await?;
+        liquid_after_storage(
+            account.amount,
+            account.locked,
+            account.storage_usage,
+            byte_cost,
+        )
     }
 
     pub async fn access_key(
@@ -32,58 +49,59 @@ impl AccountClient<'_> {
     > {
         <NearClient as ReadNear>::view_access_key_list(self.inner, account_id).await
     }
+}
 
-    /// Preserve raw key strings so `ml-dsa-65-hash:` handles survive.
-    pub async fn full_access_key_handles(
-        &self,
-        account_id: near_account_id::AccountId,
-    ) -> GatewayResult<Vec<String>> {
-        let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": "0",
-            "method": "query",
-            "params": {
-                "request_type": "view_access_key_list",
-                "finality": "optimistic",
-                "account_id": account_id,
-            },
-        });
-        let mut last_error = None;
-        for endpoint in &self.inner.network().rpc_endpoints {
-            let mut headers = reqwest::header::HeaderMap::new();
-            if let Some(value) = &endpoint.bearer_header {
-                let header = reqwest::header::HeaderValue::from_str(value)
-                    .map_err(|e| GatewayError::NearQuery(e.to_string()))?;
-                headers.insert(reqwest::header::AUTHORIZATION, header.clone());
-                headers.insert(reqwest::header::HeaderName::from_static("x-api-key"), header);
-            }
-            let http = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .default_headers(headers)
-                .build()
-                .map_err(|e| GatewayError::NearQuery(e.to_string()))?;
-            match http.post(endpoint.url.clone()).json(&request).send().await {
-                Ok(response) => match response.json::<serde_json::Value>().await {
-                    Ok(body) => {
-                        if let Some(error) = body.get("error") {
-                            last_error = Some(format!("RPC error: {error}"));
-                            continue;
-                        }
-                        let keys = body
-                            .pointer("/result/keys")
-                            .and_then(|v| v.as_array())
-                            .ok_or_else(|| GatewayError::NearQuery("missing result.keys".into()))?;
-                        return Ok(keys
-                            .iter()
-                            .filter(|key| key.pointer("/access_key/permission").and_then(|p| p.as_str()) == Some("FullAccess"))
-                            .filter_map(|key| key.get("public_key").and_then(|p| p.as_str()).map(str::to_owned))
-                            .collect());
-                    }
-                    Err(error) => last_error = Some(error.to_string()),
-                },
-                Err(error) => last_error = Some(error.to_string()),
-            }
+fn liquid_after_storage(
+    amount: NearToken,
+    locked: NearToken,
+    storage_usage: u64,
+    byte_cost: NearToken,
+) -> GatewayResult<NearToken> {
+    let required = byte_cost
+        .as_yoctonear()
+        .checked_mul(u128::from(storage_usage))
+        .ok_or_else(|| {
+            GatewayError::NearQuery("account storage backing overflows u128".to_owned())
+        })?;
+    let liquid_backing = required.saturating_sub(locked.as_yoctonear());
+    Ok(NearToken::from_yoctonear(
+        amount.as_yoctonear().saturating_sub(liquid_backing),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spendable_near_reserves_only_storage_not_already_backed_by_locked_stake() -> GatewayResult<()>
+    {
+        for (amount, locked, usage, price, expected) in [
+            (50, 0, 4, 5, 30),
+            (50, 10, 4, 5, 40),
+            (50, 20, 4, 5, 50),
+            (50, 25, 4, 5, 50),
+            (10, 0, 4, 5, 0),
+            (50, 0, 0, 5, 50),
+        ] {
+            assert_eq!(
+                liquid_after_storage(
+                    NearToken::from_yoctonear(amount),
+                    NearToken::from_yoctonear(locked),
+                    usage,
+                    NearToken::from_yoctonear(price)
+                )?
+                .as_yoctonear(),
+                expected
+            );
         }
-        Err(GatewayError::NearQuery(last_error.unwrap_or_else(|| "no RPC endpoints".into())))
+        assert!(liquid_after_storage(
+            NearToken::from_yoctonear(50),
+            NearToken::from_yoctonear(0),
+            2,
+            NearToken::from_yoctonear(u128::MAX)
+        )
+        .is_err());
+        Ok(())
     }
 }

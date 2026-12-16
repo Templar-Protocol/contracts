@@ -185,7 +185,11 @@ impl SigningKeyLease {
 
         let (nonce, block_hash, _) = self
             .signer
-            .fetch_tx_nonce(transaction.signer_id.clone(), self.public_key.clone(), network)
+            .fetch_tx_nonce(
+                transaction.signer_id.clone(),
+                self.public_key.clone(),
+                network,
+            )
             .await
             .map_err(|error| GatewayError::NearTransaction(error.to_string()))?;
 

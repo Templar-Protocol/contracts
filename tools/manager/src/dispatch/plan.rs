@@ -238,9 +238,7 @@ pub(super) async fn apply(ctx: CliContext, args: Apply) -> anyhow::Result<()> {
             .ok()
             .and_then(|key| key.as_str().map(ToOwned::to_owned))
             .unwrap_or_default();
-        if !args.allow_foreign_full_access_key {
-            ensure_granted_keys_are_yours(&file, &mine)?;
-        }
+        check_granted_keys(&file, &mine, args.allow_foreign_full_access_key)?;
     }
 
     if !args.yes {
@@ -771,38 +769,50 @@ async fn set_proxy(
         proxy,
     } = feed;
 
+    let operation = Operation::TargetFunctionCall(
+        templar_proxy_oracle_near_governance_common::target::admin_set_proxy(
+            price_id,
+            Some(proxy),
+            None,
+        )
+        .context("encode the `admin_set_proxy` call")?,
+    );
+    // Governance and its proposal do not exist yet. Bind execution gas to the
+    // exact immutable operation moved into the preceding create step.
+    let execution = client
+        .plan_governance_execution(
+            WriteRequest {
+                signer_account_id: signer_id.clone().into(),
+                idempotency_key: None,
+                body: gov::ExecuteProposal {
+                    governance_id: governance_id.clone(),
+                    id: proposal_id,
+                    gas: None,
+                },
+            },
+            &operation,
+        )
+        .await
+        .with_context(|| format!("planning `{}`", gov::ExecuteProposal::RPC_METHOD))?;
+
     let mut steps = step(
         client,
         signer_id,
         &format!("propose {side} proxy (proposal {proposal_id})"),
         gov::CreateProposal {
-            governance_id: governance_id.clone(),
+            governance_id,
             id: proposal_id,
-            operation: Operation::TargetFunctionCall(
-                templar_proxy_oracle_near_governance_common::target::admin_set_proxy(
-                    price_id,
-                    Some(proxy),
-                    None,
-                )
-                .context("encode the `admin_set_proxy` call")?,
-            ),
+            operation,
             requested_ttl: ttl_default,
             encoding: ProposalEncoding::Json,
+            gas: None,
         },
     )
     .await?;
-    steps.extend(
-        step(
-            client,
-            signer_id,
-            &format!("execute {side} proxy proposal {proposal_id}"),
-            gov::ExecuteProposal {
-                governance_id,
-                id: proposal_id,
-            },
-        )
-        .await?,
-    );
+    steps.push((
+        format!("execute {side} proxy proposal {proposal_id}"),
+        execution,
+    ));
     Ok(steps)
 }
 
@@ -1101,18 +1111,25 @@ async fn ensure_targets_free(
     Ok(())
 }
 
-/// Refuse a plan that would leave the applier without a key on an account it
-/// creates.
-///
-/// Presence, not exclusivity: `--with-full-access-key` grants co-owners
-/// deliberately, and `render` prints every granted key before the confirmation
-/// prompt. The irreversible loss is paying to create an account you cannot use.
-fn ensure_granted_keys_are_yours(file: &PlanFile, mine: &str) -> anyhow::Result<()> {
+/// Check the keys granted on created accounts. Always parses `full_access_keys`
+/// so malformed grant lists fail closed even when `--allow-foreign-full-access-key`
+/// explicitly opts out of requiring the signer's own key.
+fn check_granted_keys(file: &PlanFile, mine: &str, allow_foreign: bool) -> anyhow::Result<()> {
     for step in &file.steps {
         for call in &step.function_calls {
             let granted = granted_keys(call)?;
-            anyhow::ensure!(
-                granted.is_empty() || granted.iter().any(|key| key == mine),
+            if granted.is_empty() || granted.iter().any(|key| key == mine) {
+                continue;
+            }
+            if allow_foreign {
+                tracing::warn!(
+                    step = %step.label,
+                    granted = %granted.join(", "),
+                    "--allow-foreign-full-access-key set: granting full access without the signing key",
+                );
+                continue;
+            }
+            anyhow::bail!(
                 "`{}` grants full access to {}, none of which you hold. Applying \
                  this would hand control of the new account to a key you do not \
                  have; re-plan with your own --public-key.",
@@ -1126,6 +1143,17 @@ fn ensure_granted_keys_are_yours(file: &PlanFile, mine: &str) -> anyhow::Result<
         }
     }
     Ok(())
+}
+
+/// Refuse a plan that would leave the applier without a key on an account it
+/// creates.
+///
+/// Presence, not exclusivity: `--with-full-access-key` grants co-owners
+/// deliberately, and `render` prints every granted key before the confirmation
+/// prompt. The irreversible loss is paying to create an account you cannot use.
+#[cfg(test)]
+fn ensure_granted_keys_are_yours(file: &PlanFile, mine: &str) -> anyhow::Result<()> {
+    check_granted_keys(file, mine, false)
 }
 
 /// The keys a deploy grants full access to on the account it creates.
@@ -1489,6 +1517,29 @@ mod tests {
                 "the refusal must name the keys that were granted"
             );
         }
+    }
+
+    #[test]
+    fn allow_foreign_full_access_key_accepts_foreign_grants_but_rejects_malformed_lists() {
+        let mut foreign = bare_plan(PLAN_SCHEMA_VERSION);
+        foreign.steps = steps_with(PlanArgs::Json(serde_json::json!({
+            "name": "m",
+            "version_key": "v1",
+            "full_access_keys": ["ed25519:foreign"],
+        })));
+        super::check_granted_keys(&foreign, "ml-dsa-65:mine", true)
+            .expect("explicit foreign override allows a valid foreign grant");
+
+        let mut malformed = bare_plan(PLAN_SCHEMA_VERSION);
+        malformed.steps = steps_with(PlanArgs::Json(serde_json::json!({
+            "name": "m",
+            "version_key": "v1",
+            "full_access_keys": "not-a-list",
+        })));
+        assert!(
+            super::check_granted_keys(&malformed, "ml-dsa-65:mine", true).is_err(),
+            "malformed full_access_keys must still fail closed under --allow-foreign-full-access-key"
+        );
     }
 
     /// A governance proposal creates no account, so it contributes no target.

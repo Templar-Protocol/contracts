@@ -184,7 +184,7 @@ impl SignTransaction for FakeSigner {
         let public_key = lease.public_key();
         let nonce = {
             let mut nonces = self.nonces.lock().unwrap();
-            let next = nonces.entry(public_key).or_default();
+            let next = nonces.entry(public_key.clone()).or_default();
             *next += 1;
             *next
         };
@@ -285,7 +285,7 @@ struct BroadcastLog {
 impl BroadcastLog {
     fn enter(&self, public_key: PublicKey, nonce: u64) {
         let mut state = self.state.lock().unwrap();
-        state.order.push((public_key, nonce));
+        state.order.push((public_key.clone(), nonce));
 
         let per_key = state.active.entry(public_key).or_default();
         *per_key += 1;
@@ -302,13 +302,13 @@ impl BroadcastLog {
         state.active_total -= 1;
     }
 
-    fn nonces_for(&self, public_key: PublicKey) -> Vec<u64> {
+    fn nonces_for(&self, public_key: &PublicKey) -> Vec<u64> {
         self.state
             .lock()
             .unwrap()
             .order
             .iter()
-            .filter(|(key, _)| *key == public_key)
+            .filter(|(key, _)| key == public_key)
             .map(|(_, nonce)| *nonce)
             .collect()
     }
@@ -338,7 +338,8 @@ impl ExecuteOperation for BroadcastExecutor {
         signed: SignedTransaction,
     ) -> GatewayResult<Option<StepOutcome>> {
         let public_key = signed.transaction.public_key();
-        self.log.enter(public_key, signed.transaction.nonce());
+        self.log
+            .enter(public_key.clone(), signed.transaction.nonce());
         sleep(self.broadcast_delay).await;
         self.log.exit(public_key);
         Ok(Some(step_outcome(true)))
@@ -391,7 +392,7 @@ impl ExecuteOperation for FakeExecutor {
     }
 }
 
-fn driver(store: Arc<MemoryStore>, executor: FakeExecutor) -> OperationDriver {
+fn driver(store: SharedOperationStore, executor: FakeExecutor) -> OperationDriver {
     OperationDriver::new(store, Arc::new(FakeSigner::default()), Arc::new(executor))
 }
 
@@ -708,7 +709,109 @@ async fn startup_recovery_clears_a_backlog_of_expired_orphans() {
         .await
         .unwrap();
 
-    assert!(store.list_incomplete_operations().await.unwrap().is_empty());
+    assert!(store
+        .list_incomplete_operation_ids()
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// A [`MemoryStore`] whose load of one operation fails, as an undecodable row does.
+struct UnloadableStore {
+    inner: MemoryStore,
+    unloadable: OperationId,
+}
+
+#[async_trait]
+impl OperationStore for UnloadableStore {
+    async fn get_by_id(
+        &self,
+        operation_id: &OperationId,
+    ) -> GatewayResult<Option<StoredOperation>> {
+        if *operation_id == self.unloadable {
+            return Err(GatewayError::InvalidStoredOperation(
+                "Unexpected variant tag: 24".to_owned(),
+            ));
+        }
+        self.inner.get_by_id(operation_id).await
+    }
+
+    async fn get_by_idempotency_key(
+        &self,
+        idempotency_key: &IdempotencyKey,
+    ) -> GatewayResult<Option<StoredOperation>> {
+        self.inner.get_by_idempotency_key(idempotency_key).await
+    }
+
+    async fn create_or_get_operation(
+        &self,
+        rpc_method: &str,
+        signer_account_id: ManagedAccountId,
+        idempotency_key: Option<IdempotencyKey>,
+        request_fingerprint_hash: [u8; 32],
+        request_payload: Vec<u8>,
+        plan: OperationPlan,
+    ) -> GatewayResult<CreateOperationResult> {
+        self.inner
+            .create_or_get_operation(
+                rpc_method,
+                signer_account_id,
+                idempotency_key,
+                request_fingerprint_hash,
+                request_payload,
+                plan,
+            )
+            .await
+    }
+
+    async fn save_operation(&self, operation: StoredOperation) -> GatewayResult<()> {
+        self.inner.save_operation(operation).await
+    }
+
+    async fn delete_reservation(&self, operation_id: &OperationId) -> GatewayResult<()> {
+        self.inner.delete_reservation(operation_id).await
+    }
+
+    async fn list_incomplete_operation_ids(&self) -> GatewayResult<Vec<OperationId>> {
+        let mut operation_ids = self.inner.list_incomplete_operation_ids().await?;
+        // Always exercise continuation after the failed load, regardless of map order.
+        operation_ids.sort_unstable_by_key(|operation_id| operation_id != &self.unloadable);
+        Ok(operation_ids)
+    }
+}
+
+#[tokio::test]
+async fn startup_recovery_counts_an_unloadable_operation_and_resumes_the_rest() {
+    let unloadable = OperationId("unloadable".to_owned());
+    let store = Arc::new(UnloadableStore {
+        inner: MemoryStore::new(),
+        unloadable: unloadable.clone(),
+    });
+    for id in ["orphan-0", "unloadable", "orphan-1"] {
+        let mut op = step_op(expired_submitted_step());
+        op.id = OperationId(id.to_owned());
+        store.save_operation(op).await.unwrap();
+    }
+    let executor = FakeExecutor::new(
+        vec![],
+        vec![
+            Ok(TransactionRecord::NoRecord),
+            Ok(TransactionRecord::NoRecord),
+        ],
+    );
+
+    let result = driver(store.clone(), executor)
+        .resume_incomplete_operations()
+        .await;
+
+    assert!(
+        matches!(&result, Err(GatewayError::IncompleteRecovery(message)) if message == "1 operation(s) failed to resume"),
+        "{result:?}"
+    );
+    assert_eq!(
+        store.list_incomplete_operation_ids().await.unwrap(),
+        vec![unloadable]
+    );
 }
 
 #[tokio::test]
@@ -1026,7 +1129,7 @@ async fn concurrent_writers_on_one_key_broadcast_in_nonce_order() {
         1,
         "one access key must never broadcast concurrently"
     );
-    assert_ascending(&log.nonces_for(pool_public_key(0)));
+    assert_ascending(&log.nonces_for(&pool_public_key(0)));
 }
 
 /// Pooling stays a throughput multiplier: separate keys run in parallel, each
@@ -1053,7 +1156,7 @@ async fn pooled_keys_broadcast_in_parallel() {
         "pooled keys must broadcast in parallel"
     );
     for index in 0..KEYS {
-        assert_ascending(&log.nonces_for(pool_public_key(index)));
+        assert_ascending(&log.nonces_for(&pool_public_key(index)));
     }
 }
 
@@ -1080,7 +1183,7 @@ async fn prepared_step_is_re_signed_without_waiting_on_its_original_key() {
         true,
         Some(CurrentStep::Prepared {
             transaction: sample_transaction(),
-            signed_transaction: Box::new(dummy_signed_transaction(signing_key, 42)),
+            signed_transaction: Box::new(dummy_signed_transaction(signing_key.clone(), 42)),
             tx_hash: CryptoHash(NearCryptoHash::default()),
         }),
         vec![],
@@ -1095,9 +1198,9 @@ async fn prepared_step_is_re_signed_without_waiting_on_its_original_key() {
         .unwrap();
 
     assert_eq!(result.status(), OperationStatus::Succeeded);
-    assert_eq!(log.nonces_for(pool_public_key(0)), vec![1]);
+    assert_eq!(log.nonces_for(&pool_public_key(0)), vec![1]);
     assert!(
-        log.nonces_for(signing_key).is_empty(),
+        log.nonces_for(&signing_key).is_empty(),
         "the stored nonce must never reach the network"
     );
 }
@@ -1124,7 +1227,7 @@ async fn prepared_step_signed_with_a_retired_key_is_re_signed_on_a_current_one()
         true,
         Some(CurrentStep::Prepared {
             transaction: sample_transaction(),
-            signed_transaction: Box::new(dummy_signed_transaction(retired_key, 42)),
+            signed_transaction: Box::new(dummy_signed_transaction(retired_key.clone(), 42)),
             tx_hash: CryptoHash(NearCryptoHash::default()),
         }),
         vec![],
@@ -1138,9 +1241,9 @@ async fn prepared_step_signed_with_a_retired_key_is_re_signed_on_a_current_one()
         .unwrap();
 
     assert_eq!(result.status(), OperationStatus::Succeeded);
-    assert_eq!(log.nonces_for(pool_public_key(0)), vec![1]);
+    assert_eq!(log.nonces_for(&pool_public_key(0)), vec![1]);
     assert!(
-        log.nonces_for(retired_key).is_empty(),
+        log.nonces_for(&retired_key).is_empty(),
         "the retired key's stored signature must never reach the network"
     );
 }

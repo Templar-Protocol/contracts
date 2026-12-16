@@ -18,6 +18,30 @@ pub struct Config {
     pub min_interval_between_updates_ms: u64,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigValidationError {
+    #[error("signer_count_threshold must be greater than zero")]
+    ZeroSignerThreshold,
+    #[error(transparent)]
+    InvalidSigners(#[from] redstone::network::error::Error),
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<(), ConfigValidationError> {
+        if self.signer_count_threshold == 0 {
+            return Err(ConfigValidationError::ZeroSignerThreshold);
+        }
+        redstone::contract::verification::verify_signers_config(
+            &self.redstone_signers(),
+            self.signer_count_threshold,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
 pub const DATA_STALENESS: TimestampMillis = TimestampMillis::from_millis(30 * 60 * 60 * 1000);
 
 pub const FEED_TTL_SECS: u32 = 2 * 24 * 60 * 60;
@@ -39,17 +63,25 @@ impl redstone::Crypto for NearCrypto {
         signature_bytes: impl AsRef<[u8]>,
         message_hash: Self::KeccakOutput,
     ) -> Result<redstone::Bytes, redstone::CryptoError> {
-        use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+        let signature = signature_bytes.as_ref();
+        // The host aborts the receipt on a signature that is not 64 bytes or a
+        // recovery byte above 3, so both are errors here. It takes 2 and 3 and
+        // reports that nothing was recovered.
+        let signature: &[u8; 64] = signature
+            .try_into()
+            .map_err(|_| redstone::CryptoError::Signature(signature.to_vec()))?;
+        if recovery_byte > 3 {
+            return Err(redstone::CryptoError::RecoveryByte(recovery_byte));
+        }
 
-        let signature_bytes = signature_bytes.as_ref();
-        let signature = Signature::try_from(signature_bytes)
-            .map_err(|_| redstone::CryptoError::Signature(signature_bytes.to_vec()))?;
-        let r_id = RecoveryId::try_from(recovery_byte)
-            .map_err(|_| redstone::CryptoError::RecoveryByte(recovery_byte))?;
-        let result = VerifyingKey::recover_from_prehash(&message_hash, &signature, r_id)
-            .map_err(|_| redstone::CryptoError::RecoverPreHash)?;
+        // Recovered by the host: the same curve arithmetic compiled into the
+        // contract costs about 18 Tgas a signature, the host call 0.28 Tgas.
+        // `true` refuses a high `s`. `Crypto::recover_address` refuses one before it calls this.
+        let key = near_sdk::env::ecrecover(&message_hash, signature, recovery_byte, true)
+            .ok_or(redstone::CryptoError::RecoverPreHash)?;
 
-        Ok(result.to_encoded_point(false).to_bytes().to_vec().into())
+        // The host returns the point without the SEC1 tag the SDK expects first.
+        Ok([&[0x04][..], &key[..]].concat().into())
     }
 }
 

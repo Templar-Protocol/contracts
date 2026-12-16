@@ -4,8 +4,8 @@ use std::str::FromStr;
 use async_trait::async_trait;
 use borsh::{to_vec, BorshDeserialize};
 use chrono::{DateTime, Utc};
-use near_api::types::transaction::SignedTransaction;
-use near_api::types::CryptoHash as NearCryptoHash;
+use near_api::types::transaction::{SignedTransaction, Transaction, TransactionV0, TransactionV1};
+use near_api::types::{CryptoHash as NearCryptoHash, Signature};
 use serde_json::Value;
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -330,15 +330,14 @@ WHERE
         Ok(())
     }
 
-    async fn list_incomplete_operations(&self) -> GatewayResult<Vec<StoredOperation>> {
-        let mut tx = begin_read_tx(&self.pool).await?;
-        let operation_rows = load_incomplete_operations_ordered(&mut tx).await?;
-        let mut operations = Vec::with_capacity(operation_rows.len());
-        for operation_row in operation_rows {
-            operations.push(load_stored_operation(&mut tx, operation_row).await?);
-        }
-        tx.commit().await?;
-        Ok(operations)
+    async fn list_incomplete_operation_ids(&self) -> GatewayResult<Vec<OperationId>> {
+        let operation_uuids = sqlx::query_scalar::<_, uuid::Uuid>(OPERATION_SELECT_INCOMPLETE_IDS)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(operation_uuids
+            .into_iter()
+            .map(|operation_uuid| OperationId(operation_uuid.to_string()))
+            .collect())
     }
 }
 
@@ -370,15 +369,6 @@ async fn load_operation_by_idempotency_key(
     sqlx::query_as::<_, OperationRow>(OPERATION_SELECT_BY_IDEMPOTENCY_KEY)
         .bind(idempotency_key.0.as_str())
         .fetch_optional(&mut **tx)
-        .await
-        .map_err(Into::into)
-}
-
-async fn load_incomplete_operations_ordered(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> GatewayResult<Vec<OperationRow>> {
-    sqlx::query_as::<_, OperationRow>(OPERATION_SELECT_INCOMPLETE_ORDERED)
-        .fetch_all(&mut **tx)
         .await
         .map_err(Into::into)
 }
@@ -421,25 +411,15 @@ WHERE
     operation.idempotency_key = $1
 ";
 
-const OPERATION_SELECT_INCOMPLETE_ORDERED: &str = r"
+const OPERATION_SELECT_INCOMPLETE_IDS: &str = r"
 SELECT
-    operation.id,
-    operation.rpc_method,
-    operation.signer_account_id,
-    operation.idempotency_key,
-    operation.request_fingerprint_hash,
-    operation.request_payload,
-    plan.created_at AS plan_created_at,
-    operation.created_at,
-    operation.updated_at,
-    operation.completed_at
+    id
 FROM
-    gateway_operations AS operation
-    LEFT JOIN gateway_operation_plans AS plan ON plan.operation_id = operation.id
+    gateway_operations
 WHERE
-    operation.completed_at IS NULL
+    completed_at IS NULL
 ORDER BY
-    operation.created_at ASC
+    created_at ASC
 ";
 
 async fn load_stored_operation(
@@ -1542,7 +1522,18 @@ fn parse_signed_transaction(value: Option<Vec<u8>>) -> GatewayResult<SignedTrans
             )
         })
         .and_then(|bytes| {
-            SignedTransaction::try_from_slice(&bytes)
+            // near-api-types 0.8.6 derives a tagged decoder but writes V0 untagged.
+            // Remove this workaround once https://github.com/near/near-api-rs/issues/146
+            // is released and we upgrade. Keep the canonical-wire regression tests.
+            // V0 starts with an AccountId length (2..=64); only V1 starts with 1.
+            let decoded = match bytes.split_first() {
+                Some((1, payload)) => <(TransactionV1, Signature)>::try_from_slice(payload)
+                    .map(|(transaction, signature)| (Transaction::V1(transaction), signature)),
+                _ => <(TransactionV0, Signature)>::try_from_slice(&bytes)
+                    .map(|(transaction, signature)| (Transaction::V0(transaction), signature)),
+            };
+            decoded
+                .map(|(transaction, signature)| SignedTransaction::new(signature, transaction))
                 .map_err(|error| GatewayError::InvalidStoredOperation(error.to_string()))
         })
 }
@@ -1559,14 +1550,12 @@ fn parse_crypto_hash(value: Option<&str>) -> GatewayResult<Option<CryptoHash>> {
 
 #[cfg(test)]
 mod tests {
-    use near_api::types::transaction::{
-        actions::{Action, TransferAction},
-        SignedTransaction, Transaction, TransactionV0,
-    };
+    use near_api::types::transaction::actions::{Action, TransferAction};
     use near_api::types::CryptoHash as NearCryptoHash;
     use templar_gateway_types::{NearGas, NearToken, OperationStatus};
 
     use super::*;
+    use std::collections::HashSet;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
     struct StepTimestampRow {
@@ -1604,6 +1593,95 @@ mod tests {
             .parse()
             .unwrap();
         SignedTransaction::new(signature, transaction)
+    }
+
+    fn signed_transaction_with_priority(
+        signer_id: &str,
+        priority_fee: Option<u64>,
+    ) -> SignedTransaction {
+        let signed = dummy_signed_transaction();
+        let Transaction::V0(mut transaction) = signed.transaction else {
+            panic!("expected V0");
+        };
+        transaction.signer_id = signer_id.parse().unwrap();
+        transaction.actions = sample_transaction().actions;
+        let transaction = match priority_fee {
+            None => Transaction::V0(transaction),
+            Some(priority_fee) => Transaction::V1(TransactionV1 {
+                signer_id: transaction.signer_id,
+                public_key: transaction.public_key,
+                nonce: transaction.nonce,
+                receiver_id: transaction.receiver_id,
+                block_hash: transaction.block_hash,
+                actions: transaction.actions,
+                priority_fee,
+            }),
+        };
+        SignedTransaction::new(signed.signature, transaction)
+    }
+
+    #[rstest::rstest]
+    #[case::v0_minimum_account("aa", None)]
+    #[case::v0_maximum_account(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        None
+    )]
+    #[case::v1_priority_fee("signer.near", Some(19))]
+    fn canonical_signed_transaction_round_trip(
+        #[case] signer_id: &str,
+        #[case] priority_fee: Option<u64>,
+    ) {
+        let signed = signed_transaction_with_priority(signer_id, priority_fee);
+        let bytes = to_vec(&signed).unwrap();
+        let decoded = parse_signed_transaction(Some(bytes.clone())).unwrap();
+        assert_eq!(decoded.transaction, signed.transaction);
+        assert_eq!(decoded.signature, signed.signature);
+        assert_eq!(decoded.get_hash(), signed.get_hash());
+        assert_eq!(to_vec(&decoded).unwrap(), bytes);
+    }
+
+    #[rstest::rstest]
+    #[case::v0(None)]
+    #[case::v1(Some(19))]
+    fn malformed_signed_transactions_are_rejected(#[case] priority_fee: Option<u64>) {
+        let signed = signed_transaction_with_priority("signer.near", priority_fee);
+        let bytes = to_vec(&signed).unwrap();
+        for length in 0..bytes.len() {
+            assert!(
+                matches!(
+                    parse_signed_transaction(Some(bytes[..length].to_vec())),
+                    Err(GatewayError::InvalidStoredOperation(_))
+                ),
+                "accepted truncated transaction of length {length}"
+            );
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(matches!(
+            parse_signed_transaction(Some(trailing)),
+            Err(GatewayError::InvalidStoredOperation(_))
+        ));
+        let version_prefix = usize::from(priority_fee.is_some());
+        let mut invalid_account = bytes.clone();
+        invalid_account[version_prefix + 4] = b'/';
+        assert!(matches!(
+            parse_signed_transaction(Some(invalid_account)),
+            Err(GatewayError::InvalidStoredOperation(_))
+        ));
+        let mut invalid_key = bytes;
+        invalid_key[version_prefix + 4 + "signer.near".len()] = u8::MAX;
+        assert!(matches!(
+            parse_signed_transaction(Some(invalid_key)),
+            Err(GatewayError::InvalidStoredOperation(_))
+        ));
+    }
+
+    #[test]
+    fn missing_signed_transaction_is_rejected() {
+        assert!(matches!(
+            parse_signed_transaction(None),
+            Err(GatewayError::InvalidStoredOperation(_))
+        ));
     }
 
     fn sample_outcome() -> ExecutionOutcome {
@@ -1701,6 +1779,62 @@ mod tests {
             tx_hash: CryptoHash(NearCryptoHash::default()),
         });
         store.save_operation(operation.clone()).await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn prepared_operation_round_trip(pool: PgPool) {
+        let store = PostgresStore {
+            pool,
+            schema: "public".to_owned(),
+        };
+        let mut transaction = sample_transaction();
+        transaction.signer_account_id =
+            ManagedAccountId("alice.relayer.tmplr.near".parse().unwrap());
+        let CreateOperationResult::Created(mut operation) = store
+            .create_or_get_operation(
+                "tx.transfer",
+                transaction.signer_account_id.clone(),
+                None,
+                [17; 32],
+                serde_json::to_vec(&serde_json::json!({})).unwrap(),
+                OperationPlan {
+                    steps: vec![transaction.clone()],
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a freshly created operation");
+        };
+        let signed =
+            signed_transaction_with_priority(transaction.signer_account_id.0.as_str(), None);
+        let bytes = to_vec(&signed).unwrap();
+        let hash = signed.get_hash();
+        operation.remaining_steps.pop_front();
+        operation.current_step = Some(CurrentStep::Prepared {
+            transaction: transaction.clone(),
+            signed_transaction: Box::new(signed.clone()),
+            tx_hash: hash.into(),
+        });
+        store.save_operation(operation.clone()).await.unwrap();
+
+        let restored = store.get_by_id(&operation.id).await.unwrap().unwrap();
+        let Some(CurrentStep::Prepared {
+            transaction: restored_transaction,
+            signed_transaction,
+            tx_hash,
+        }) = restored.current_step
+        else {
+            panic!("expected a restored Prepared step");
+        };
+        assert_eq!(restored_transaction, transaction);
+        assert_eq!(signed_transaction.transaction, signed.transaction);
+        assert_eq!(signed_transaction.signature, signed.signature);
+        assert_eq!(signed_transaction.get_hash(), hash);
+        assert_eq!(tx_hash, hash.into());
+        assert_eq!(to_vec(&signed_transaction).unwrap(), bytes);
+        assert!(restored.completed_steps.is_empty());
+        assert!(restored.remaining_steps.is_empty());
     }
 
     /// A progress save must not drop the operation's idempotency key — the
@@ -1955,7 +2089,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn list_incomplete_operations_uses_completed_at_filter(pool: PgPool) {
+    async fn list_incomplete_operation_ids_uses_completed_at_filter(pool: PgPool) {
         let store = PostgresStore {
             pool,
             schema: "public".to_owned(),
@@ -2004,9 +2138,60 @@ mod tests {
             .await
             .unwrap();
 
-        let incomplete = store.list_incomplete_operations().await.unwrap();
-        assert_eq!(incomplete.len(), 1);
-        assert_eq!(incomplete[0].id, pending.id);
+        let incomplete = store.list_incomplete_operation_ids().await.unwrap();
+        assert_eq!(incomplete, vec![pending.id]);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn list_incomplete_operation_ids_survives_an_undecodable_operation(pool: PgPool) {
+        let store = PostgresStore {
+            pool,
+            schema: "public".to_owned(),
+        };
+        let healthy = sample_operation(OperationStatus::Pending);
+        insert_operation_tx(&store.pool, &healthy, None)
+            .await
+            .unwrap();
+        let CreateOperationResult::Created(mut undecodable) = store
+            .create_or_get_operation(
+                "tx.transfer",
+                ManagedAccountId("signer.near".parse().unwrap()),
+                None,
+                [15; 32],
+                b"{}".to_vec(),
+                OperationPlan {
+                    steps: vec![sample_transaction()],
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a freshly created operation");
+        };
+        prepare_first_step(&store, &mut undecodable).await;
+        sqlx::query(
+            "UPDATE gateway_step_executions SET signed_transaction = $2 WHERE operation_id = $1",
+        )
+        .bind(parse_operation_uuid(&undecodable.id).unwrap())
+        .bind(vec![24_u8])
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let incomplete: HashSet<_> = store
+            .list_incomplete_operation_ids()
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            incomplete,
+            HashSet::from([healthy.id, undecodable.id.clone()])
+        );
+        assert!(matches!(
+            store.get_by_id(&undecodable.id).await,
+            Err(GatewayError::InvalidStoredOperation(_))
+        ));
     }
 
     #[sqlx::test(migrations = "./migrations")]

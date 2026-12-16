@@ -4,7 +4,7 @@ rust-version.workspace = true
 license.workspace = true
 name = "templar-common"
 repository.workspace = true
-version = "2.3.0"
+version = "3.0.0"
 description = "Shared contract types, events, assets, and math for Templar Protocol"
 
 [dependencies]
@@ -12,7 +12,6 @@ borsh = { workspace = true, features = ["rc"] }
 derive_more.workspace = true
 hex-literal.workspace = true
 hex.workspace = true
-k256.workspace = true
 near-contract-standards.workspace = true
 near-sdk-contract-tools.workspace = true
 near-sdk = { workspace = true, default-features = false }

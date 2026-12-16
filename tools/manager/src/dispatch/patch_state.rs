@@ -1,10 +1,8 @@
-use std::time::Duration;
-
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
 use near_api::{
     types::{account::ContractState, AccountId, CryptoHash, Reference},
-    Account, Contract, NetworkConfig, RPCEndpoint,
+    Account, Contract, NetworkConfig,
 };
 use near_primitives::{account::AccountContract, hash::CryptoHash as ChainCryptoHash};
 use near_token::NearToken;
@@ -12,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use templar_gateway_types::ProtocolLimits;
 
 use crate::{
+    commands::keychain::{fetch_access_key_list, rpc_client, AccessKeyHandle, AccessKeyListTarget},
     context::CliContext,
     report::Reporter,
     spec::check::{Check, Status},
@@ -30,7 +29,7 @@ pub struct StateSnapshot {
     pub storage_usage: u64,
     pub contract: AccountContract,
     pub code: Vec<u8>,
-    pub access_keys: Vec<(near_api::types::PublicKey, near_api::types::AccessKey)>,
+    pub access_keys: Vec<(AccessKeyHandle, near_api::types::AccessKey)>,
     pub entries: Vec<RawStateEntry>,
     pub block_hash: CryptoHash,
     pub request_count: usize,
@@ -43,7 +42,7 @@ struct SnapshotDigest<'a> {
     storage_usage: u64,
     contract: &'a AccountContract,
     code: &'a [u8],
-    access_keys: &'a [(near_api::types::PublicKey, near_api::types::AccessKey)],
+    access_keys: &'a [(AccessKeyHandle, near_api::types::AccessKey)],
     entries: &'a [RawStateEntry],
 }
 
@@ -125,15 +124,16 @@ pub async fn fetch_complete_state(
         block_hash,
     )
     .await?;
-    let mut access_keys = Account(account_id.clone())
-        .list_keys()
-        .at(Reference::AtBlockHash(block_hash))
-        .fetch_from(network)
-        .await
-        .with_context(|| format!("fetch access keys for {account_id} at {block_hash}"))?;
+    let mut access_keys = fetch_access_key_list(
+        network,
+        account_id,
+        AccessKeyListTarget::BlockHash(block_hash),
+    )
+    .await
+    .with_context(|| format!("fetch access keys for {account_id} at {block_hash}"))?;
     ensure_block(access_keys.block_hash, block_hash, "access keys")?;
     access_keys
-        .data
+        .keys
         .sort_by(|(left, _), (right, _)| left.cmp(right));
 
     let (entries, request_count) = fetch_entries(network, account_id, block_hash).await?;
@@ -141,7 +141,7 @@ pub async fn fetch_complete_state(
         account.data.storage_usage,
         &contract,
         &code,
-        &access_keys.data,
+        &access_keys.keys,
         &entries,
         limits,
     )?;
@@ -152,7 +152,7 @@ pub async fn fetch_complete_state(
         storage_usage: account.data.storage_usage,
         contract,
         code,
-        access_keys: access_keys.data,
+        access_keys: access_keys.keys,
         entries,
         block_hash,
         request_count,
@@ -242,27 +242,6 @@ struct StateQueryEntry {
     value: String,
 }
 
-fn rpc_client(endpoint: &RPCEndpoint) -> Result<reqwest::Client> {
-    let timeout = Duration::from_secs(15);
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(timeout)
-        .timeout(timeout);
-    if let Some(bearer_header) = &endpoint.bearer_header {
-        let mut headers = reqwest::header::HeaderMap::new();
-        let mut header = bearer_header
-            .parse::<reqwest::header::HeaderValue>()
-            .context("invalid RPC API key header")?;
-        header.set_sensitive(true);
-        headers.insert(reqwest::header::AUTHORIZATION, header.clone());
-        headers.insert(
-            reqwest::header::HeaderName::from_static("x-api-key"),
-            header,
-        );
-        builder = builder.default_headers(headers);
-    }
-    builder.build().context("build contract storage RPC client")
-}
-
 async fn fetch_state_page(
     network: &NetworkConfig,
     request: &StateQueryRequest<'_>,
@@ -270,7 +249,13 @@ async fn fetch_state_page(
     let mut last_error = None;
     let mut request_count = 0;
     for endpoint in &network.rpc_endpoints {
-        let client = rpc_client(endpoint)?;
+        let client = match rpc_client(endpoint) {
+            Ok(client) => client,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
         let attempts = usize::from(endpoint.retries).max(1);
         for attempt in 0..attempts {
             request_count += 1;
@@ -382,7 +367,7 @@ fn verify_storage_usage(
     expected: u64,
     contract: &AccountContract,
     code: &[u8],
-    keys: &[(near_api::types::PublicKey, near_api::types::AccessKey)],
+    keys: &[(AccessKeyHandle, near_api::types::AccessKey)],
     entries: &[RawStateEntry],
     limits: &ProtocolLimits,
 ) -> Result<()> {
@@ -391,8 +376,8 @@ fn verify_storage_usage(
             AccountContract::Local(_) => u128::try_from(code.len())?,
             _ => u128::from(contract.identifier_storage_usage()),
         };
-    for (public_key, access_key) in keys {
-        accounted += u128::try_from(borsh::object_length(public_key)?)?;
+    for (handle, access_key) in keys {
+        accounted += u128::try_from(handle.trie_id_len())?;
         accounted += u128::try_from(borsh::object_length(access_key)?)?;
         accounted += u128::from(limits.num_extra_bytes_record);
     }
@@ -411,6 +396,8 @@ fn verify_storage_usage(
 
 #[cfg(test)]
 mod tests {
+    use near_api::RPCEndpoint;
+
     use super::*;
 
     fn limits() -> ProtocolLimits {
@@ -449,6 +436,27 @@ mod tests {
             &limits(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn complete_state_accounting_uses_33_byte_trie_handle_for_ml_dsa_keys() {
+        let access_key = near_api::types::AccessKey {
+            nonce: 1.into(),
+            permission: near_api::types::AccessKeyPermission::FullAccess,
+        };
+        let ml_handle = AccessKeyHandle::MlDsa65([0x42; 32]);
+        // 100 account + 3 code + 33 handle (tag 3 + 32B SHA3-256) + 9 access_key + 40 record overhead.
+        let expected =
+            100 + 3 + 33 + u64::try_from(borsh::object_length(&access_key).unwrap()).unwrap() + 40;
+        verify_storage_usage(
+            expected,
+            &AccountContract::Local(ChainCryptoHash([0; 32])),
+            b"abc",
+            &[(ml_handle, access_key)],
+            &[],
+            &limits(),
+        )
+        .expect("ML-DSA-65 access key is accounted by its 33-byte on-trie handle");
     }
 
     #[test]

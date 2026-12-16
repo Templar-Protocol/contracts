@@ -1,6 +1,6 @@
 [package]
 name = "templar-manager"
-version = "0.10.0"
+version = "0.10.1"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -32,6 +32,7 @@ near-sandbox.workspace = true
 near-token.workspace = true
 bs58.workspace = true
 sha3.workspace = true
+zeroize.workspace = true
 json-patch.workspace = true
 keyring.workspace = true
 templar-sandbox.workspace = true

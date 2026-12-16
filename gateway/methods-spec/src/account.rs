@@ -24,6 +24,13 @@ pub struct GetResult {
     pub global_contract_account_id: Option<AccountId>,
 }
 
+/// Liquid NEAR available after storage backing, using the live protocol byte cost.
+#[derive(MethodSpec, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[method(read = "account.getSpendableBalance", output = NearToken)]
+pub struct GetSpendableBalance {
+    pub account_id: AccountId,
+}
+
 /// Fetch the deployed WASM bytes of a locally deployed contract.
 #[derive(MethodSpec, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[method(read = "account.getCode", output = Base64Bytes)]
@@ -68,15 +75,6 @@ pub struct GetAccessKeyResult {
 #[derive(MethodSpec, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[method(read = "account.listAccessKeys", output = Vec<AccessKeyEntry>)]
 pub struct ListAccessKeys {
-    pub account_id: AccountId,
-}
-
-/// Raw full-access handles exactly as `view_access_key_list` returns them.
-/// ML-DSA keys arrive as `ml-dsa-65-hash:` handles, which typed `PublicKey`
-/// parsing drops; `near-api`'s list call therefore cannot see them.
-#[derive(MethodSpec, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[method(read = "account.listFullAccessKeyHandles", output = Vec<String>)]
-pub struct ListFullAccessKeyHandles {
     pub account_id: AccountId,
 }
 

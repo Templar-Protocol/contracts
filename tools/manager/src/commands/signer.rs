@@ -75,7 +75,7 @@ pub struct SignerArgs {
     /// Backend that signs the transaction. Defaults to `secret-key`.
     #[arg(long, value_enum, value_name = "BACKEND", conflicts_with = "print")]
     sign_with: Option<SigningBackend>,
-    /// Private key for `--signer-id`, in `ed25519:…` form.
+    /// Private key for `--signer-id` (e.g. `ed25519:…`, `secp256k1:…`, or `ml-dsa-65:…`).
     ///
     /// Required by the `secret-key` backend, named or defaulted; other backends
     /// and `--print` need no credential.
@@ -143,7 +143,7 @@ impl SignerArgs {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("missing --secret-key"))?
             .parse()
-            .map_err(|_| anyhow::anyhow!("--secret-key/$SECRET_KEY is not a valid `ed25519:…` key"))
+            .map_err(|_| anyhow::anyhow!("--secret-key/$SECRET_KEY is not a valid NEAR secret key"))
     }
 }
 
@@ -170,8 +170,8 @@ impl TryFrom<&SignerArgs> for Authorization {
         if let Mode::InProcess(secret) = &authorization.mode {
             ensure_asserted_key_is_held(
                 &authorization.account_id,
-                authorization.asserted_public_key.clone(),
-                secret.public_key(),
+                authorization.asserted_public_key.as_ref(),
+                &secret.public_key(),
             )?;
         }
         Ok(authorization)
@@ -200,7 +200,8 @@ impl Authorization {
             }
             Mode::Keychain => "--sign-with for writes that embed the signer's key",
         };
-        self.asserted_public_key.clone()
+        self.asserted_public_key
+            .clone()
             .map(PublicKey::from)
             .ok_or_else(|| anyhow::anyhow!("--public-key is required with {required_with}"))
     }
@@ -230,8 +231,8 @@ impl Authorization {
                     network,
                     asserted_public_key.clone(),
                 )
-                    .await
-                    .context("find a usable key for this account in the OS keychain")?;
+                .await
+                .context("find a usable key for this account in the OS keychain")?;
                 Signer::from_secret_key(secret).context("build a signer from the keychain key")?
             }
         };
@@ -241,7 +242,7 @@ impl Authorization {
             .await
             .context("ask the signing backend which key it will sign with")?;
         // An external backend can only be checked once it says which key it holds.
-        ensure_asserted_key_is_held(&account_id, asserted_public_key.clone(), public_key.clone())?;
+        ensure_asserted_key_is_held(&account_id, asserted_public_key.as_ref(), &public_key)?;
 
         let pooled = PooledSigner::from_signer(account_id, signer)
             .await
@@ -256,8 +257,8 @@ impl Authorization {
 /// someone else.
 fn ensure_asserted_key_is_held(
     account_id: &ManagedAccountId,
-    asserted: Option<CliPublicKey>,
-    held: CliPublicKey,
+    asserted: Option<&CliPublicKey>,
+    held: &CliPublicKey,
 ) -> anyhow::Result<()> {
     if let Some(asserted) = asserted {
         anyhow::ensure!(
@@ -279,7 +280,7 @@ fn ensure_asserted_key_is_held(
 /// `Debug` is hand-written to redact `secret_key`; do not derive it.
 #[derive(Args, Clone)]
 pub struct SecretKeyArgs {
-    /// Private key that signs each discovered account, in `ed25519:…` form.
+    /// Private key that signs each discovered account (e.g. `ed25519:…`, `secp256k1:…`, or `ml-dsa-65:…`).
     #[arg(
         long,
         env = "SECRET_KEY",

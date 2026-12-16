@@ -88,7 +88,7 @@ pub(super) async fn dry_run(ctx: CliContext, args: DryRun) -> Result<()> {
     let secret_key = setup_account(
         &local_network,
         &plan.spec.account_id,
-        Some(&plan.public_key.clone()),
+        Some(&plan.public_key),
         &built.state,
     )
     .await?;
