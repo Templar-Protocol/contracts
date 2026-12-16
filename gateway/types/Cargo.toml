@@ -11,7 +11,7 @@ description = "Shared wire, block, and error types for the Templar gateway"
 base64.workspace = true
 borsh.workspace = true
 clap = { workspace = true, optional = true }
-near-api-types = "0.8.5"
+near-api-types = { workspace = true }
 near-openapi-types.workspace = true
 near-account-id = { workspace = true, features = ["serde", "schemars"] }
 near-gas = { workspace = true, features = ["serde", "schemars"] }

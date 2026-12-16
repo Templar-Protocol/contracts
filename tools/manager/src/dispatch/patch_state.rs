@@ -1,10 +1,8 @@
-use std::time::Duration;
-
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine as _;
 use near_api::{
     types::{account::ContractState, AccountId, CryptoHash, Reference},
-    Account, Contract, NetworkConfig, RPCEndpoint,
+    Account, Contract, NetworkConfig,
 };
 use near_primitives::{account::AccountContract, hash::CryptoHash as ChainCryptoHash};
 use near_token::NearToken;
@@ -12,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use templar_gateway_types::ProtocolLimits;
 
 use crate::{
+    commands::keychain::rpc_client,
     context::CliContext,
     report::Reporter,
     spec::check::{Check, Status},
@@ -242,27 +241,6 @@ struct StateQueryEntry {
     value: String,
 }
 
-fn rpc_client(endpoint: &RPCEndpoint) -> Result<reqwest::Client> {
-    let timeout = Duration::from_secs(15);
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(timeout)
-        .timeout(timeout);
-    if let Some(bearer_header) = &endpoint.bearer_header {
-        let mut headers = reqwest::header::HeaderMap::new();
-        let mut header = bearer_header
-            .parse::<reqwest::header::HeaderValue>()
-            .context("invalid RPC API key header")?;
-        header.set_sensitive(true);
-        headers.insert(reqwest::header::AUTHORIZATION, header.clone());
-        headers.insert(
-            reqwest::header::HeaderName::from_static("x-api-key"),
-            header,
-        );
-        builder = builder.default_headers(headers);
-    }
-    builder.build().context("build contract storage RPC client")
-}
-
 async fn fetch_state_page(
     network: &NetworkConfig,
     request: &StateQueryRequest<'_>,
@@ -270,7 +248,13 @@ async fn fetch_state_page(
     let mut last_error = None;
     let mut request_count = 0;
     for endpoint in &network.rpc_endpoints {
-        let client = rpc_client(endpoint)?;
+        let client = match rpc_client(endpoint) {
+            Ok(client) => client,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
         let attempts = usize::from(endpoint.retries).max(1);
         for attempt in 0..attempts {
             request_count += 1;
@@ -411,6 +395,8 @@ fn verify_storage_usage(
 
 #[cfg(test)]
 mod tests {
+    use near_api::RPCEndpoint;
+
     use super::*;
 
     fn limits() -> ProtocolLimits {

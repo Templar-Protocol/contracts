@@ -93,7 +93,7 @@ async fn inspected_delegate_hash_verifies_the_chain_accepted_signature_without_f
     let nonce = client
         .read(account::GetAccessKey {
             account_id: sender.0.clone(),
-            public_key: public_key.into(),
+            public_key: public_key.clone().into(),
         })
         .await?
         .nonce
@@ -113,7 +113,7 @@ async fn inspected_delegate_hash_verifies_the_chain_accepted_signature_without_f
                     deposit: NearToken::from_yoctonear(0),
                 }))],
             },
-            public_key,
+            public_key.clone(),
             nonce,
             block.hash.into(),
             block.height + 100,
