@@ -11,8 +11,9 @@ pub struct InitArgs {
     /// state and `key` are persisted by `new`.
     ///
     /// These transactions execute in separate receipts and are **not** atomic
-    /// with account initialization: if a deferred transaction fails, the
-    /// overall call reports failure while the contract remains initialized with
-    /// `key` stored, requiring a follow-up `execute` call for recovery.
+    /// with account initialization. The constructor returns their final promise,
+    /// so its outcome reflects the last receipt, but a failure does not roll back
+    /// the initialized account or any earlier successful receipt. Inspect every
+    /// receipt even when the final one succeeds.
     pub execute: Option<Vec<crate::transaction::Transaction>>,
 }

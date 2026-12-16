@@ -47,8 +47,12 @@ impl DerefMut for Contract {
 ///
 /// # Panics
 ///
-/// - If the list of transactions is empty.
+/// - If the transaction list, an action list, or a method name is empty.
 fn transactions_to_promise(transactions: &[Transaction]) -> Promise {
+    for transaction in transactions {
+        transaction.validate();
+    }
+
     let mut promise = transactions[0].to_promise();
 
     for transaction in &transactions[1..] {
@@ -69,7 +73,8 @@ impl Contract {
     /// receipts atomic with `new`: if a deferred transaction fails, the overall
     /// call may report failure while the contract state and `key` are already
     /// persisted and `new` cannot be re-invoked. Recovery then requires a
-    /// subsequent signed `execute` call.
+    /// subsequent signed `execute` call. Inspect every receipt: a successful
+    /// final receipt can mask earlier failures.
     ///
     /// **Account recreation warning:** Do not recreate or fund a deleted or
     /// previously compromised account ID until all receipts dispatched by the
@@ -84,8 +89,7 @@ impl Contract {
         self_.add_key(key);
 
         if let Some(transactions) = execute.filter(|e| !e.is_empty()) {
-            let p = transactions_to_promise(&transactions);
-            p.as_return().detach();
+            transactions_to_promise(&transactions).as_return().detach();
         }
 
         self_
@@ -161,18 +165,23 @@ impl Contract {
         );
 
         let key = args.key_id();
-        let Some(key_entry) = self.keys.get_mut(&key) else {
+        let Some(key_entry) = self.keys.get(&key) else {
             templar_common::panic_with_message("Key does not exist")
         };
         let next_key_entry = key_entry.next();
-        *key_entry = next_key_entry;
 
         let execution_parameters = self.payload_execution_parameters(&next_key_entry);
         let transactions = args
             .verify(&execution_parameters, |_| true)
             .unwrap_or_else(|e| templar_common::panic_with_message(&e.to_string()));
 
+        // Preflight the whole batch before changing state. The SDK schedules lazily
+        // on drop, so consumers must still ignore logs from failed receipts.
         let promise = transactions_to_promise(&transactions);
+        *self
+            .keys
+            .get_mut(&key)
+            .expect("authenticated key must remain stored") = next_key_entry;
 
         templar_universal_account::Event::NonceExecution {
             key,

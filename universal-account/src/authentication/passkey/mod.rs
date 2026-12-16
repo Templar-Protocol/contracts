@@ -35,18 +35,37 @@ impl<T> Key<Message<T>> for VerifyKey {
         &self,
         mws: &super::MessageWithSignature<Message<T>>,
     ) -> Result<(), CheckSignatureError> {
-        if mws.message.hash_for_signing()
-            != mws.auxiliary.client_data_json.parsed.challenge.as_slice()
-        {
+        let client_data_json = &mws.auxiliary.client_data_json.parsed;
+        if client_data_json.r#type != "webauthn.get" {
+            return Err(CheckSignatureError::Other(
+                "clientDataJSON.type must be webauthn.get".into(),
+            ));
+        }
+        if mws.message.hash_for_signing() != client_data_json.challenge.as_slice() {
             return Err(CheckSignatureError::Other(
                 "Computed hash does not match clientDataJSON.challenge".into(),
             ));
         }
 
-        let payload_prehash = sig_base(
-            &mws.auxiliary.authenticator_data,
-            &mws.auxiliary.client_data_json,
-        );
+        let authenticator_data = &mws.auxiliary.authenticator_data;
+        if authenticator_data.len() < 37 {
+            return Err(CheckSignatureError::Other(
+                "authenticatorData must be at least 37 bytes".into(),
+            ));
+        }
+        let flags = authenticator_data[32];
+        if flags & 0x01 == 0 {
+            return Err(CheckSignatureError::Other(
+                "authenticatorData user-present flag must be set".into(),
+            ));
+        }
+        if flags & 0x10 != 0 && flags & 0x08 == 0 {
+            return Err(CheckSignatureError::Other(
+                "authenticatorData backup-state flag requires backup eligibility".into(),
+            ));
+        }
+
+        let payload_prehash = sig_base(authenticator_data, &mws.auxiliary.client_data_json);
 
         if VerifyingKey::from(*self.0)
             .verify(&payload_prehash, &*mws.signature)
@@ -153,12 +172,12 @@ mod tests {
     }
 
     fn authenticator_data() -> AuthenticatorData {
-        AuthenticatorData([0u8; 32].into())
+        AuthenticatorData([1u8; 37].into())
     }
 
     fn client_data_json(challenge: data::Challenge) -> ClientDataJson {
         ClientDataJson {
-            r#type: "type".to_string(),
+            r#type: "webauthn.get".to_string(),
             challenge,
             origin: "origin".to_string(),
             cross_origin: None,
@@ -177,6 +196,32 @@ mod tests {
 
         let verify_key = VerifyKey(signer.public_key().into());
         verify_key.verify_signature(mws).unwrap();
+    }
+
+    #[test]
+    fn webauthn_assertion_fields() {
+        let signer = signer();
+        let key = VerifyKey(signer.public_key().into());
+        for (kind, len, flags, valid) in [
+            ("webauthn.create", 37, 0x01, false),
+            ("webauthn.get", 36, 0x01, false),
+            ("webauthn.get", 37, 0x00, false),
+            ("webauthn.get", 37, 0x11, false),
+            ("webauthn.get", 37, 0x09, true),
+            ("webauthn.get", 38, 0x19, true),
+        ] {
+            let message = message();
+            let mut client = client_data_json(data::Challenge(message.hash_for_signing()));
+            client.r#type = kind.to_string();
+            let mut data = vec![0; len];
+            data[32] = flags;
+            let signed = message.sign(&signer, AuthenticatorData(data.into()), client);
+            assert_eq!(
+                key.verify_signature(signed).is_ok(),
+                valid,
+                "{kind}, len={len}, flags={flags:#x}"
+            );
+        }
     }
 
     #[test]

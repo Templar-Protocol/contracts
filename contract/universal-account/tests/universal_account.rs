@@ -602,7 +602,32 @@ async fn failed_or_empty_execute_emits_no_nonce_execution_and_rejects_empty_befo
         empty_outcome.logs,
     );
 
-    // 3. Valid execute still emits nonce_execution.
+    // A later invalid action must not consume the nonce or emit its event.
+    let mut invalid = mint_action(100);
+    invalid.function_name.clear();
+    let payload = WithRawString::from_parsed(Payload::new(
+        key_entry.clone().next_nonce(),
+        vec![Transaction {
+            receiver_id: to_sdk(&ft),
+            actions: vec![mint_action(100).into(), invalid.into()].into(),
+        }]
+        .into_boxed_slice(),
+    ));
+    let rejected = execute_as(
+        network,
+        &ua,
+        &relayer,
+        relayer_signer.clone(),
+        sk.execute_args(payload),
+    )
+    .await?;
+    rejected.assert_failure_contains("Method name cannot be empty");
+    assert!(!rejected
+        .logs
+        .iter()
+        .any(|log| log.contains("nonce_execution")));
+
+    // The same nonce still works and emits nonce_execution.
     let valid_outcome = execute_as(
         network,
         &ua,

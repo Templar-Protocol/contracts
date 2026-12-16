@@ -469,9 +469,9 @@ mod tests {
                     let challenge = m.hash_for_signing().into();
                     Box::new(m.sign(
                         &keypair,
-                        passkey::data::AuthenticatorData([1u8; 32].into()),
+                        passkey::data::AuthenticatorData([1u8; 37].into()),
                         passkey::data::ClientDataJson {
-                            r#type: "type".to_string(),
+                            r#type: "webauthn.get".to_string(),
                             challenge,
                             origin: "origin".to_string(),
                             cross_origin: None,

@@ -322,9 +322,9 @@ fn create_message<T: near_sdk::serde::Serialize>(
 
     payload.sign(
         secret_key,
-        AuthenticatorData(Box::new([0xffu8; 32])),
+        AuthenticatorData(Box::new([0xffu8; 37])),
         ClientDataJson {
-            r#type: "type".to_string(),
+            r#type: "webauthn.get".to_string(),
             challenge,
             origin: "origin".to_string(),
             cross_origin: None,
@@ -1052,7 +1052,7 @@ pub async fn universal_account_regression_0_2_0(#[future(awt)] mut init_test: In
     })
     .unwrap();
 
-    let authenticator_data = AuthenticatorData(Box::new([0xff_u8; 32]));
+    let authenticator_data = AuthenticatorData(Box::new([0xff_u8; 37]));
 
     let sig_base = [
         &*authenticator_data,

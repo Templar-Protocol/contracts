@@ -81,10 +81,16 @@ cargo near deploy build-non-reproducible-wasm <account-id> \
 
 1. The action should be executed by the account.
 
+## Passkey verification boundary
+
+The contract verifies that the enrolled P-256 key signed the assertion and that its challenge matches the exact Universal Account request. It requires `clientDataJSON.type` to be `webauthn.get`, at least 37 bytes of authenticator data, and the user presence (`UP`) flag. Backup state (`BS`) is valid only when backup eligibility (`BE`) is set.
+
+Direct execution is origin-agnostic, not full WebAuthn relying-party verification. The contract does not enforce `origin`, `crossOrigin`, `topOrigin`, RP ID hash, user verification (`UV`), or signature counters. A relayer may restrict origins for sponsorship, but that policy does not apply to direct execution.
+
 ## Execution & Operational Semantics
 
 - **Batch partial-failure semantics:** `execute` dispatches transactions sequentially via `Promise::then` and returns only the final promise. Chaining guarantees execution order, not all-or-nothing atomicity: if an intermediate receipt fails, later receipts in the batch still execute, earlier succeeded receipts are not rolled back, and the terminal transaction status reflects only the final receipt. Clients must inspect every receipt outcome in RPC results rather than relying solely on the terminal status.
-- **Non-atomic constructor actions (`new` with `execute`):** Optional transactions passed to `new(..., execute)` are scheduled asynchronously in separate receipts via `as_return().detach()`. If a deferred transaction fails, the deployment call may report failure even though the contract state and initial controller key have already been persisted; `new` cannot be called again, and recovery requires a follow-up signed `execute` transaction.
+- **Non-atomic constructor actions (`new` with `execute`):** Optional transactions passed to `new(..., execute)` are scheduled asynchronously in separate receipts via `as_return().detach()`. Inspect every receipt: the returned promise reports only the last receipt, so earlier failures can coexist with a successful result. If the last deferred transaction fails, the deployment call may report failure even though the contract state and initial controller key have already been persisted; `new` cannot be called again, and recovery requires a follow-up signed `execute` transaction.
 - **Weighted gas (`FunctionCallWeight`):** `execute` is permissionless, so any submitter chooses the enclosing prepaid gas budget. Gas distributed to a `FunctionCallWeight` action comes from unused enclosing gas, which a submitter can starve while still consuming the signed nonce and running subsequent transactions. Signers must set static `gas` high enough for each call to succeed independently and treat `weight` strictly as optional execution headroom.
 - **Same-ID account recreation:** On NEAR, pending receipts (including yielded promises up to the 200-block yield timeout and native actions such as `AddFullAccessKey`, `DeployContract`, or `DeleteAccount` that bypass contract code) are addressed by `AccountId` and survive account deletion. Never recreate or fund a deleted or compromised Universal Account under the same account ID until all receipts dispatched by its previous lifetime have resolved.
 

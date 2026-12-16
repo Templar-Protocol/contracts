@@ -80,9 +80,9 @@ impl TestSigner {
 
                 let message: MessageWithSignature<_> = payload.sign(
                     secret_key,
-                    AuthenticatorData(Box::new([0xff_u8; 32])),
+                    AuthenticatorData(Box::new([0xff_u8; 37])),
                     ClientDataJson {
-                        r#type: "type".to_string(),
+                        r#type: "webauthn.get".to_string(),
                         challenge: challenge.into(),
                         origin: "origin".to_string(),
                         cross_origin: None,

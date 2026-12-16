@@ -1,8 +1,11 @@
+use std::num::NonZeroU128;
+
 use near_sdk::{
     json_types::{Base58CryptoHash, Base64VecU8, U128, U64},
-    near, AccountId, Allowance, Gas, GasWeight, NearToken, Promise,
+    near,
+    serde::{self, Deserialize, Deserializer, Serialize, Serializer},
+    AccountId, Allowance, Gas, GasWeight, NearToken, Promise,
 };
-use std::num::NonZeroU128;
 
 #[derive(Debug, Clone)]
 #[near(serializers = [borsh, json])]
@@ -13,6 +16,20 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// # Panics
+    /// Panics for an empty batch or an empty function name.
+    pub fn validate(&self) {
+        assert!(!self.actions.is_empty(), "Action list is empty");
+        for action in &self.actions {
+            if let Action::FunctionCall(call) | Action::FunctionCallWeight { call, .. } = action {
+                assert!(
+                    !call.function_name.is_empty(),
+                    "Method name cannot be empty"
+                );
+            }
+        }
+    }
+
     pub fn to_promise(&self) -> Promise {
         let mut promise = Promise::new(self.receiver_id.clone());
 
@@ -68,17 +85,28 @@ impl From<FunctionCallAction> for Action {
     }
 }
 
-fn deserialize_nonzero_allowance<'de, D>(deserializer: D) -> Result<Option<U128>, D::Error>
+fn serialize_allowance<S>(allowance: &Option<NonZeroU128>, serializer: S) -> Result<S::Ok, S::Error>
 where
-    D: near_sdk::serde::Deserializer<'de>,
+    S: Serializer,
 {
-    let allowance = <Option<U128> as near_sdk::serde::Deserialize>::deserialize(deserializer)?;
-    if matches!(allowance, Some(U128(0))) {
-        return Err(near_sdk::serde::de::Error::custom(
-            "allowance must be non-zero; omit or pass null for unlimited",
-        ));
-    }
-    Ok(allowance)
+    allowance
+        .map(|value| U128(value.get()))
+        .serialize(serializer)
+}
+
+fn deserialize_allowance<'de, D>(deserializer: D) -> Result<Option<NonZeroU128>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<U128>::deserialize(deserializer)?
+        .map(|value| {
+            NonZeroU128::new(value.0).ok_or_else(|| {
+                near_sdk::serde::de::Error::custom(
+                    "allowance must be non-zero; omit or pass null for unlimited",
+                )
+            })
+        })
+        .transpose()
 }
 
 #[derive(Debug, Clone)]
@@ -124,8 +152,13 @@ pub enum Action {
         /// unlimited allowance. A positive integer sets a limited allowance.
         /// Explicit `"0"` is rejected because NEAR's Promise API encodes
         /// unlimited as `0` and cannot create a zero-allowance key.
-        #[serde(default, deserialize_with = "deserialize_nonzero_allowance")]
-        allowance: Option<U128>,
+        #[serde(
+            default,
+            serialize_with = "serialize_allowance",
+            deserialize_with = "deserialize_allowance"
+        )]
+        #[cfg_attr(not(target_arch = "wasm32"), schemars(with = "Option<U128>"))]
+        allowance: Option<NonZeroU128>,
         receiver_id: AccountId,
         function_names: String,
         nonce: u64,
@@ -288,14 +321,9 @@ impl Action {
                 function_names,
                 nonce,
             } => {
-                let allowance = match allowance {
-                    None => Allowance::Unlimited,
-                    Some(a) => Allowance::Limited(NonZeroU128::new(a.0).unwrap_or_else(|| {
-                        near_sdk::env::panic_str(
-                            "Allowance cannot be zero; omit or pass null for unlimited",
-                        )
-                    })),
-                };
+                let allowance = allowance
+                    .map(Allowance::Limited)
+                    .unwrap_or(Allowance::Unlimited);
                 promise.add_access_key_allowance_with_nonce(
                     public_key.clone(),
                     allowance,
@@ -330,6 +358,7 @@ mod tests {
         types::GasWeight,
     };
     use near_sdk::{
+        borsh::BorshDeserialize,
         mock::MockAction,
         test_utils::{self, VMContextBuilder},
     };
@@ -358,7 +387,7 @@ mod tests {
     #[case(Action::AddFullAccessKey { public_key: "ed25519:6E8sCci9badyRkXb3JoRpBj5p8C6Tw41ELDZoiihKEtp".parse().unwrap(), nonce: 1234 }, "alice.near".parse().unwrap(), false, 203_530_250_000)]
     #[case(Action::AddAccessKey {
             public_key: "ed25519:6E8sCci9badyRkXb3JoRpBj5p8C6Tw41ELDZoiihKEtp".parse().unwrap(),
-            allowance: Some(U128(1234)),
+            allowance: Some(NonZeroU128::new(1234).unwrap()),
             receiver_id: "contract.near".parse().unwrap(),
             function_names: "fn_1,fn_2".into(),
             nonce: 12345,
@@ -518,29 +547,62 @@ mod tests {
         ));
 
         let positive_json = r#"{"AddAccessKey":{"public_key":"ed25519:6E8sCci9badyRkXb3JoRpBj5p8C6Tw41ELDZoiihKEtp","allowance":"1","receiver_id":"contract.near","function_names":"fn_1","nonce":1}}"#;
+        let action = near_sdk::serde_json::from_str::<Action>(positive_json).unwrap();
+        assert_eq!(
+            near_sdk::serde_json::to_string(&action).unwrap(),
+            positive_json
+        );
+
+        let mut bytes = near_sdk::borsh::to_vec(&action).unwrap();
         assert!(matches!(
-            near_sdk::serde_json::from_str::<Action>(positive_json).unwrap(),
-            Action::AddAccessKey {
-                allowance: Some(U128(1)),
-                ..
-            }
+            Action::try_from_slice(&bytes).unwrap(),
+            Action::AddAccessKey { allowance: Some(value), .. } if value.get() == 1
         ));
+        // Legacy Borsh: action tag, public key, then Option<U128>.
+        let Action::AddAccessKey { public_key, .. } = action else {
+            unreachable!()
+        };
+        let offset = 1 + near_sdk::borsh::to_vec(&public_key).unwrap().len();
+        let limited = &mut bytes[offset..offset + 17];
+        assert_eq!(limited, near_sdk::borsh::to_vec(&Some(U128(1))).unwrap());
+        limited.copy_from_slice(&near_sdk::borsh::to_vec(&Some(U128(0))).unwrap());
+        assert!(Action::try_from_slice(&bytes).is_err());
     }
 
     #[test]
-    #[should_panic = "Allowance cannot be zero"]
-    fn add_access_key_panics_on_zero_allowance_in_add() {
-        let context = VMContextBuilder::new().build();
-        near_sdk::testing_env!(context);
+    #[should_panic(expected = "Action list is empty")]
+    fn reject_empty_actions() {
+        Transaction {
+            receiver_id: "alice.near".parse().unwrap(),
+            actions: Box::default(),
+        }
+        .validate();
+    }
 
-        let action = Action::AddAccessKey {
-            public_key: public_key(7),
-            allowance: Some(U128(0)),
-            receiver_id: "access_key7.near".parse().unwrap(),
-            function_names: "access_key7".to_string(),
-            nonce: 7,
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[should_panic(expected = "Method name cannot be empty")]
+    fn reject_empty_method(#[case] weighted: bool) {
+        let call = Box::new(FunctionCallAction::new(
+            "",
+            vec![],
+            NearToken::ZERO,
+            Gas::from_tgas(1),
+        ));
+        let action = if weighted {
+            Action::FunctionCallWeight {
+                call,
+                weight: U64(1),
+            }
+        } else {
+            Action::FunctionCall(call)
         };
-        let _ = action.add(Promise::new("receiver.near".parse().unwrap()));
+        Transaction {
+            receiver_id: "alice.near".parse().unwrap(),
+            actions: vec![action].into(),
+        }
+        .validate();
     }
 
     #[allow(clippy::too_many_lines)]
@@ -585,7 +647,9 @@ mod tests {
                 },
                 Action::AddAccessKey {
                     public_key: public_key(7),
-                    allowance: Some(U128(NearToken::from_near(7).as_yoctonear())),
+                    allowance: Some(
+                        NonZeroU128::new(NearToken::from_near(7).as_yoctonear()).unwrap(),
+                    ),
                     receiver_id: "access_key7.near".parse().unwrap(),
                     function_names: "access_key7".to_string(),
                     nonce: 7,
