@@ -373,11 +373,10 @@ pub(super) async fn build(
         ),
     ));
 
-    let target_handle = crate::commands::keychain::AccessKeyHandle::from_public_key(&public_key);
     let access = state
         .access_keys
         .iter()
-        .find(|(handle, _)| *handle == target_handle)
+        .find(|(key, _)| *key == public_key)
         .map(|(_, access)| access);
     reporter.record(Check::new(
         "patch.full_access_key",

@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context as _};
 use near_account_id::AccountId;
 use near_api::{
     signer::AccountKeyPair,
-    types::{AccessKey, AccessKeyPermission as NearAccessKeyPermission, CryptoHash},
+    types::{AccessKey, AccessKeyPermission as NearAccessKeyPermission},
     NetworkConfig, PublicKey, RPCEndpoint, SecretKey,
 };
 use serde::{Deserialize, Serialize};
@@ -51,16 +51,6 @@ impl AccessKeyHandle {
             }
         }
     }
-
-    /// Length in bytes of this handle's on-trie Borsh encoding (1-byte tag +
-    /// raw handle bytes), matching `near_crypto::PublicKeyHandle::trie_id_len`.
-    pub(crate) const fn trie_id_len(&self) -> usize {
-        match self {
-            Self::Classical(PublicKey::ED25519(_)) => 1 + 32,
-            Self::Classical(PublicKey::SECP256K1(_)) => 1 + 64,
-            Self::Classical(PublicKey::MLDSA65(_)) | Self::MlDsa65(_) => 1 + ML_DSA_65_HASH_LENGTH,
-        }
-    }
 }
 
 impl fmt::Display for AccessKeyHandle {
@@ -73,12 +63,6 @@ impl fmt::Display for AccessKeyHandle {
                 bs58::encode(hash).into_string()
             ),
         }
-    }
-}
-
-impl Serialize for AccessKeyHandle {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
     }
 }
 
@@ -124,17 +108,9 @@ impl FromStr for AccessKeyHandle {
     }
 }
 
-/// Which block/finality to query in `view_access_key_list`.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum AccessKeyListTarget {
-    Final,
-    BlockHash(CryptoHash),
-}
-
 /// Decoded `view_access_key_list` response preserving `ml-dsa-65-hash:` handles.
 #[derive(Debug, Clone)]
 pub(crate) struct AccessKeyListPage {
-    pub(crate) block_hash: CryptoHash,
     pub(crate) keys: Vec<(AccessKeyHandle, AccessKey)>,
 }
 
@@ -172,10 +148,7 @@ struct AccessKeyListRequest<'a> {
 struct AccessKeyListParams<'a> {
     request_type: &'static str,
     account_id: &'a AccountId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    finality: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    block_id: Option<CryptoHash>,
+    finality: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -186,7 +159,6 @@ struct AccessKeyListResponse {
 
 #[derive(Deserialize)]
 struct AccessKeyListResult {
-    block_hash: Option<CryptoHash>,
     keys: Option<Vec<RawAccessKeyEntry>>,
     error: Option<serde_json::Value>,
 }
@@ -208,12 +180,7 @@ struct RawAccessKeyView {
 pub(crate) async fn fetch_access_key_list(
     network: &NetworkConfig,
     account_id: &AccountId,
-    target: AccessKeyListTarget,
 ) -> anyhow::Result<AccessKeyListPage> {
-    let (finality, block_id) = match target {
-        AccessKeyListTarget::Final => (Some("final"), None),
-        AccessKeyListTarget::BlockHash(block_hash) => (None, Some(block_hash)),
-    };
     let request = AccessKeyListRequest {
         jsonrpc: "2.0",
         id: "access-keys",
@@ -221,8 +188,7 @@ pub(crate) async fn fetch_access_key_list(
         params: AccessKeyListParams {
             request_type: "view_access_key_list",
             account_id,
-            finality,
-            block_id,
+            finality: "final",
         },
     };
     let mut last_error = None;
@@ -255,9 +221,6 @@ pub(crate) async fn fetch_access_key_list(
                 if let Some(error) = result.error {
                     bail!("access key list query failed: {error}");
                 }
-                let block_hash = result
-                    .block_hash
-                    .context("access key list RPC omitted result.block_hash")?;
                 let raw_keys = result
                     .keys
                     .context("access key list RPC omitted result.keys")?;
@@ -272,7 +235,7 @@ pub(crate) async fn fetch_access_key_list(
                         Ok((handle, access_key))
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
-                Ok(AccessKeyListPage { block_hash, keys })
+                Ok(AccessKeyListPage { keys })
             }
             .await;
             match response {
@@ -322,7 +285,7 @@ pub(crate) async fn find_secret_key(
 
     // No asserted key: read raw handles at final state so ML-DSA hashes survive
     // without silently dropping them as near-api's typed `list_keys()` does.
-    let page = fetch_access_key_list(network, account_id, AccessKeyListTarget::Final)
+    let page = fetch_access_key_list(network, account_id)
         .await
         .with_context(|| format!("list {account_id}'s access keys"))?;
     let full_access_handles = page
@@ -446,7 +409,7 @@ mod tests {
     use keyring::credential::{Credential, CredentialApi, CredentialBuilderApi};
     use near_api::{
         signer::{keystore::KeystoreSigner, SignerTrait as _},
-        types::{crypto::secret_key::MlDsa65SecretKey, Signature},
+        types::{crypto::secret_key::MlDsa65SecretKey, CryptoHash, Signature},
     };
 
     use super::*;
@@ -584,7 +547,6 @@ mod tests {
         let public_key: PublicKey = NEAR_CRYPTO_KAT_PUBKEY.parse().expect("valid ML-DSA pubkey");
         let handle = AccessKeyHandle::from_public_key(&public_key);
         assert_eq!(handle.to_string(), EXPECTED_HANDLE);
-        assert_eq!(handle.trie_id_len(), 33);
         assert_eq!(
             EXPECTED_HANDLE
                 .parse::<AccessKeyHandle>()
@@ -844,7 +806,7 @@ mod tests {
         ];
 
         let account_id: AccountId = "pqc.testnet".parse().expect("valid account");
-        let page = fetch_access_key_list(&network, &account_id, AccessKeyListTarget::Final)
+        let page = fetch_access_key_list(&network, &account_id)
             .await
             .expect("succeeds after failover and retry");
 
