@@ -17,6 +17,13 @@ type ByteEncoding = [u8; KEY_LENGTH];
 #[near(serializers = [borsh])]
 pub struct PublicKey(pub ByteEncoding);
 
+impl PublicKey {
+    /// Returns `true` if this key encodes a low-order Ed25519 torsion point.
+    pub fn is_small_order(&self) -> bool {
+        super::is_small_order_point(&self.0)
+    }
+}
+
 impl From<PublicKey> for ByteEncoding {
     fn from(value: PublicKey) -> Self {
         value.0

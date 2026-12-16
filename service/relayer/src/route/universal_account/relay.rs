@@ -149,6 +149,11 @@ pub async fn relay(
             .actions
             .iter()
             .map(|action| match action {
+                // Note: this relayer attaches `GATEWAY_UA_WRITE_GAS` (300 TGas) to
+                // `ua.execute`, but `execute` is permissionless on-chain and any
+                // submitter can attach less gas. Signers using `FunctionCallWeight`
+                // must still provide sufficient static `call.gas` for independent
+                // success and treat `weight` strictly as extra headroom.
                 Action::FunctionCall(call) | Action::FunctionCallWeight { call, .. } => {
                     Ok((**call).clone().into())
                 }

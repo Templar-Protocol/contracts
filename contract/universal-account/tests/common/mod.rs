@@ -99,12 +99,13 @@ pub async fn deploy_with_init(
     Ok(())
 }
 
-/// Outcome of a state-changing call. Captures whether it succeeded plus a
-/// rendering of any on-chain failures (mirrors the panic message that
-/// `near-workspaces` `should_panic` assertions used to match against).
+/// Outcome of a state-changing call. Captures whether it succeeded, a
+/// rendering of any on-chain failures, and all emitted logs across transaction
+/// and receipt outcomes.
 pub struct CallOutcome {
     pub success: bool,
     pub failures: String,
+    pub logs: Vec<String>,
 }
 
 impl CallOutcome {
@@ -157,18 +158,30 @@ pub async fn call(
     // top-level `SuccessValue` — so a relayed call that did nothing would read
     // as a success.
     let top_level_success = result.is_success();
-    let (success, failures) = result.into_full().map_or_else(
-        || (top_level_success, "<transaction still pending>".to_string()),
+    let (success, failures, logs) = result.into_full().map_or_else(
+        || {
+            (
+                top_level_success,
+                "<transaction still pending>".to_string(),
+                Vec::new(),
+            )
+        },
         |full| {
             let receipt_failures = full.failures();
+            let logs = full.logs().into_iter().map(str::to_owned).collect();
             (
                 top_level_success && receipt_failures.is_empty(),
                 format!("{receipt_failures:#?}"),
+                logs,
             )
         },
     );
 
-    Ok(CallOutcome { success, failures })
+    Ok(CallOutcome {
+        success,
+        failures,
+        logs,
+    })
 }
 
 /// Relay a signed universal-account payload through the contract's `execute`
