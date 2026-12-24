@@ -60,8 +60,9 @@ decimals = 6
 
 Omit `[oracle.direct]` to deploy a dedicated proxy oracle instead. A proxy
 market names `sources` per asset and the deployment creates a governance
-contract, the oracle it owns, and the market — seven transactions, plus one
-storage registration per NEP-141 asset, rather than one.
+contract, the oracle it owns, and the market — seven transactions, plus an
+automatic storage registration per NEP-141 borrow/collateral asset, rather than
+one.
 
 ### Amounts
 
