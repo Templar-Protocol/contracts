@@ -94,7 +94,14 @@ keepers / refresh bots, and monitoring infrastructure.
 quorum (`min_sources = 1`), whether one source is configured or several, has no
 cross-check against a compromised source. `refresh`
 drops stale or future-dated sources before aggregation and fails closed if its
-per-asset storage is missing. Breakers require governance proposals to
+per-asset storage is missing. Any cross-contract invocation error from a
+configured source (call-depth exhaustion, VM trap, or contract error) aborts
+`refresh` atomically with `ContractError::SourceUnavailable` rather than
+skipping that source, so a persistently trapping source vetoes refreshes (until
+removed via governed `set_proxy`) even when other sources satisfy
+`min_sources`. Forwarding/adapter sources must not silently convert nested
+`try_call` depth failures into `Ok(None)`, which the runtime cannot distinguish
+from an ordinary absent SEP-40 price. Breakers require governance proposals to
 add/update/remove; manual trips require the `ManualTripper` role.
 
 **Governance and authorization.** Every runtime state-change except `refresh`

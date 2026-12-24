@@ -4,7 +4,7 @@ extern crate alloc;
 
 use alloc::vec::Vec as AllocVec;
 
-use soroban_sdk::{xdr::ScErrorType, Env, Error, InvokeError};
+use soroban_sdk::{Env, Error, InvokeError};
 use templar_primitives::Nanoseconds;
 use templar_proxy_oracle_kernel::Price;
 use templar_proxy_oracle_soroban_common::{
@@ -199,14 +199,10 @@ fn unwrap_source_call<T, C>(
         Ok(Ok(value)) => Some(value),
         // Source returned a value whose XDR shape does not match SEP-40.
         Ok(Err(_)) => None,
-        // Typed #[contracterror] from the source contract. Soroban's host never
-        // produces ScErrorType::Contract for call-depth exhaustion or other
-        // host/VM traps, so degrading to unavailable is safe here.
-        Err(Ok(err)) if err.is_type(ScErrorType::Contract) => None,
-        // Non-contract host error (e.g. call-depth exhaustion folded to
-        // Context::InvalidAction) or raw Wasm trap: abort the refresh so
-        // callers cannot induce partial or total outages by exhausting the
-        // call stack.
+        // Any cross-contract invocation failure (Soroban host call-depth
+        // exhaustion, raw Wasm trap, or source/wrapper contract error) aborts
+        // the refresh atomically so callers cannot induce outages or censor
+        // deeper forwarding sources via call-stack depth manipulation.
         Err(_) => env.panic_with_error(ContractError::SourceUnavailable),
     }
 }

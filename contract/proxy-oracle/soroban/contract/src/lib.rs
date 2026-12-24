@@ -359,6 +359,15 @@ impl SorobanProxyOracle {
         Ok(())
     }
 
+    /// Pull configured SEP-40 source prices, evaluate freshness and circuit
+    /// breakers, and update cache/history.
+    ///
+    /// Compliant SEP-40 sources returning `None`, stale/future timestamps, or a
+    /// mismatched `base()` degrade per-source up to `min_sources`. Any
+    /// cross-contract invocation error from a source (host depth limit, VM
+    /// trap, or contract error) aborts the refresh atomically with
+    /// `ContractError::SourceUnavailable` without mutating cache or breakers;
+    /// removing a persistently trapping source requires a governed `set_proxy`.
     pub fn refresh(env: Env, asset: Asset) -> RefreshStatus {
         extend_instance_ttl(&env);
         refresh_one(&env, asset)
