@@ -19,8 +19,8 @@ use crate::{
         cache_price, commit_history_update, load_breakers, prepare_history_update, store_breakers,
         DataKey, HistoryUpdate,
     },
-    CachedProxyPrice, CachedStatus, RefreshStatus, MAX_HISTORY_RECORDS, SOURCE_UNAVAILABLE_CODE,
-    STORAGE_FAILED_CODE,
+    CachedProxyPrice, CachedStatus, RefreshStatus, AGGREGATION_FAILED_CODE, MAX_HISTORY_RECORDS,
+    SOURCE_UNAVAILABLE_CODE, STORAGE_FAILED_CODE,
 };
 
 struct RefreshComputation {
@@ -122,19 +122,50 @@ fn apply_refresh(
         status,
         evaluated_price,
     } = computation;
-    let cached_status = status_to_cached(&status);
-    if let Some(cached_status) = cached_status {
-        cache_price(
-            env,
-            asset,
-            &CachedProxyPrice {
-                updated_at: now.as_secs(),
-                status: cached_status,
-            },
-        );
+    if let Some(cached_status) = status_to_cached(&status) {
+        let preserve_cache = should_preserve_fresh_accepted(&status)
+            && has_fresh_accepted_cache(env, asset, now.as_secs());
+        if !preserve_cache {
+            cache_price(
+                env,
+                asset,
+                &CachedProxyPrice {
+                    updated_at: now.as_secs(),
+                    status: cached_status,
+                },
+            );
+        }
     }
     publish_refresh_event(env, asset, &status, evaluated_price.as_ref());
     status
+}
+
+fn should_preserve_fresh_accepted(status: &RefreshStatus) -> bool {
+    matches!(
+        status,
+        RefreshStatus::SourceUnavailable | RefreshStatus::ResolveFailed(AGGREGATION_FAILED_CODE)
+    )
+}
+
+fn has_fresh_accepted_cache(env: &Env, asset: &Asset, now: u64) -> bool {
+    let Some(proxy_config) = env
+        .storage()
+        .persistent()
+        .get::<_, ProxyConfig>(&DataKey::Proxy(asset.clone()))
+    else {
+        return false;
+    };
+    let Some(max_age_secs) = proxy_config.max_age_secs else {
+        return false;
+    };
+    let Some(cached) = env
+        .storage()
+        .persistent()
+        .get::<_, CachedProxyPrice>(&DataKey::Cache(asset.clone()))
+    else {
+        return false;
+    };
+    cached_accepted_no_older_than(&cached, max_age_secs, now).is_some()
 }
 
 fn status_to_cached(status: &RefreshStatus) -> Option<CachedStatus> {

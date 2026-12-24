@@ -4,7 +4,7 @@ Aggregates external SEP-40 price feeds into a normalized, exponent-form cache. A
 
 The runtime is **not** itself a SEP-40 contract. It exposes:
 
-- `refresh(asset)` — pull one asset's source prices, aggregate through `templar-proxy-oracle-kernel`, apply freshness + breakers, and write the resulting status to its cache. A failed or blocked refresh replaces an accepted cache, so readers fail closed. A candidate with a non-advancing publication timestamp is still evaluated by breakers; if accepted, the cache retains the latest source-time aggregate and `RefreshEvaluated` records the candidate when it differs. The only path that performs source IO.
+- `refresh(asset)` — pull one asset's source prices, aggregate through `templar-proxy-oracle-kernel`, apply freshness + breakers, and write the resulting status to its cache. Blocked and storage-error refreshes immediately replace an accepted cache so readers fail closed; source/aggregation failures (`SourceUnavailable`, `ResolveFailed(AGGREGATION_FAILED_CODE)`) still return the failure status and emit `RefreshFailure`, while preserving an unexpired accepted cache (without extending its `updated_at`) so it ages out at `max_age_secs`. A candidate with a non-advancing publication timestamp is still evaluated by breakers; if accepted, the cache retains the latest source-time aggregate and `RefreshEvaluated` records the candidate when it differs. The only path that performs source IO.
 - `aggregated_latest(asset) -> Option<NormalizedPrice>` — the most recently
   accepted source-time aggregate `{ mantissa, expo, timestamp }`, or `None`
   after its persisted acceptance deadline or any terminal cache status. Later
