@@ -27,6 +27,12 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 /// older than this can still be valid (ENG-675).
 const TRANSACTION_VALIDITY_HORIZON: TimeDelta = TimeDelta::hours(48);
 
+/// Maximum number of fresh-read re-sign retries after a definitive pre-inclusion
+/// validation rejection (`INVALID_TRANSACTION`). Bounded to 1: a single fresh
+/// read absorbs load-balancer block-height skew or a stale nonce without
+/// looping on a permanent rejection like insufficient balance.
+const MAX_VALIDATION_RETRIES: usize = 1;
+
 #[derive(Default)]
 struct OperationLocks {
     locks: Mutex<HashMap<OperationId, Arc<Mutex<()>>>>,
@@ -493,70 +499,134 @@ impl OperationDriver {
         self.prepare_next_step(&mut operation, &lease).await?;
 
         let operation_id = operation.operation_id().clone();
-        match operation.current(self.store.clone()) {
-            Some(CurrentStepRef::Prepared(prepared_step)) => {
-                let (signed_transaction, submitted_step) = prepared_step.submit().await?;
-                let tx_hash = submitted_step.tx_hash();
-                tracing::debug!(
-                    operation_id = %operation_id.0,
-                    %tx_hash,
-                    "submitting gateway operation step"
-                );
+        for attempt in 0..=MAX_VALIDATION_RETRIES {
+            match operation.current(self.store.clone()) {
+                Some(CurrentStepRef::Prepared(prepared_step)) => {
+                    let (signed_transaction, submitted_step) = prepared_step.submit().await?;
+                    let tx_hash = submitted_step.tx_hash();
+                    tracing::debug!(
+                        operation_id = %operation_id.0,
+                        %tx_hash,
+                        attempt,
+                        "submitting gateway operation step"
+                    );
 
-                match self
-                    .operation_executor
-                    .submit_transaction(signed_transaction)
-                    .await
-                {
-                    // The submission already carries the full execution outcome,
-                    // so callers needn't re-fetch it with a separate `tx.get`.
-                    Ok(Some(step)) => {
-                        if step.is_success {
-                            tracing::debug!(
-                                operation_id = %operation_id.0,
-                                tx_hash = %step.tx_hash,
-                                "gateway operation step succeeded"
-                            );
-                            submitted_step
-                                .mark_succeeded(step.tx_hash, step.outcome)
+                    match self
+                        .operation_executor
+                        .submit_transaction(signed_transaction)
+                        .await
+                    {
+                        // The submission already carries the full execution outcome,
+                        // so callers needn't re-fetch it with a separate `tx.get`.
+                        Ok(Some(step)) => {
+                            if step.is_success {
+                                tracing::debug!(
+                                    operation_id = %operation_id.0,
+                                    tx_hash = %step.tx_hash,
+                                    "gateway operation step succeeded"
+                                );
+                                submitted_step
+                                    .mark_succeeded(step.tx_hash, step.outcome)
+                                    .await?;
+                            } else {
+                                tracing::debug!(
+                                    operation_id = %operation_id.0,
+                                    tx_hash = %step.tx_hash,
+                                    "gateway operation step reverted"
+                                );
+                                submitted_step
+                                    .mark_reverted(step.tx_hash, step.outcome)
+                                    .await?;
+                            }
+                            break;
+                        }
+                        // Broadcast but no full outcome yet: leave it Submitted for
+                        // reconciliation to resolve by querying the chain.
+                        Ok(None) => break,
+                        Err(GatewayError::TransactionRejected(detail)) => {
+                            if attempt < MAX_VALIDATION_RETRIES {
+                                self.reprepare_after_validation_rejection(
+                                    &operation_id,
+                                    &lease,
+                                    submitted_step,
+                                    &detail,
+                                )
                                 .await?;
-                        } else {
-                            tracing::debug!(
+                                continue;
+                            }
+
+                            tracing::warn!(
                                 operation_id = %operation_id.0,
-                                tx_hash = %step.tx_hash,
-                                "gateway operation step reverted"
+                                %tx_hash,
+                                raw_error = %detail,
+                                "gateway operation step rejected at validation after retry; marking step rejected"
                             );
-                            submitted_step
-                                .mark_reverted(step.tx_hash, step.outcome)
-                                .await?;
+                            submitted_step.mark_rejected().await?;
+                            return Err(GatewayError::TransactionRejected(detail));
+                        }
+                        Err(error) => {
+                            // The transaction may have reached the chain before this
+                            // error (e.g. an RPC timeout after broadcast). Leave the
+                            // step Submitted and let reconciliation settle its fate by
+                            // querying the chain; rejecting here could release a charge
+                            // for a transaction that landed.
+                            tracing::warn!(
+                                operation_id = %operation_id.0,
+                                %tx_hash,
+                                %error,
+                                "gateway operation step submission failed; left submitted for reconciliation"
+                            );
+                            return Err(error);
                         }
                     }
-                    // Broadcast but no full outcome yet: leave it Submitted for
-                    // reconciliation to resolve by querying the chain.
-                    Ok(None) => {}
-                    Err(error) => {
-                        // The transaction may have reached the chain before this
-                        // error (e.g. an RPC timeout after broadcast). Leave the
-                        // step Submitted and let reconciliation settle its fate by
-                        // querying the chain; rejecting here could release a charge
-                        // for a transaction that landed.
-                        tracing::warn!(
-                            operation_id = %operation_id.0,
-                            %tx_hash,
-                            %error,
-                            "gateway operation step submission failed; left submitted for reconciliation"
-                        );
-                        return Err(error);
-                    }
                 }
+                // A step left Submitted (no full outcome at submit time) is in flight:
+                // only reconciliation, querying by hash, can resolve it. The driving
+                // loop stops on a Submitted step, so this is reached only defensively.
+                Some(CurrentStepRef::Submitted(_) | CurrentStepRef::Failed) | None => break,
             }
-            // A step left Submitted (no full outcome at submit time) is in flight:
-            // only reconciliation, querying by hash, can resolve it. The driving
-            // loop stops on a Submitted step, so this is reached only defensively.
-            Some(CurrentStepRef::Submitted(_) | CurrentStepRef::Failed) | None => {}
         }
 
         Ok(operation)
+    }
+
+    /// Re-sign a step under the same key lease after a definitive pre-inclusion
+    /// validation rejection (`INVALID_TRANSACTION`). If re-signing fails, mark
+    /// the rejected attempt terminally `Rejected` so it is never parked as
+    /// `Submitted` for 48h reconciliation.
+    async fn reprepare_after_validation_rejection(
+        &self,
+        operation_id: &OperationId,
+        lease: &SigningKeyLease,
+        submitted_step: crate::SubmittedCurrentStep<'_>,
+        raw_error: &str,
+    ) -> GatewayResult<()> {
+        let tx_hash = submitted_step.tx_hash();
+        tracing::warn!(
+            operation_id = %operation_id.0,
+            %tx_hash,
+            %raw_error,
+            "gateway operation step rejected at validation; retrying once with a fresh read"
+        );
+        let transaction = submitted_step.transaction().clone();
+        match self
+            .transaction_signer
+            .sign_transaction(lease, transaction)
+            .await
+        {
+            Ok(prepared) => submitted_step.reprepare(prepared).await,
+            Err(sign_error) => {
+                if let Err(save_error) = submitted_step.mark_rejected().await {
+                    tracing::warn!(
+                        operation_id = %operation_id.0,
+                        %tx_hash,
+                        %save_error,
+                        "failed to mark rejected step after retry signing error"
+                    );
+                }
+                Err(sign_error)
+            }
+        }
     }
 
     /// Reconcile a single in-flight operation (looked up by idempotency key)

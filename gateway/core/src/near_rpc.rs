@@ -14,10 +14,20 @@ use std::{
 };
 
 use near_api::{
-    advanced::{ExecuteSignedTransaction, ResponseHandler, RpcBuilder, RpcType},
-    errors::{ExecuteTransactionError, QueryError, RetryError, SendRequestError, SignerError},
-    types::{transaction::result::TransactionResult, BlockHeight, CryptoHash, Nonce},
+    advanced::{to_final_execution_outcome, ResponseHandler, RpcBuilder, RpcType},
+    errors::{QueryError, RetryError, SendRequestError, SignerError},
+    types::{
+        transaction::{
+            result::{ExecutionFinalResult, TransactionResult},
+            SignedTransaction,
+        },
+        BlockHeight, CryptoHash, Nonce, TxExecutionStatus,
+    },
     AccountId, NetworkConfig, PublicKey, Signer,
+};
+use near_openapi_client::types::{
+    JsonRpcRequestForSendTx, JsonRpcRequestForSendTxMethod, RpcSendTransactionRequest,
+    RpcTransactionResponse,
 };
 
 /// How long a refused primary key is skipped before it is tried again, matching
@@ -137,20 +147,33 @@ impl NearRpc {
         .await
     }
 
-    /// Broadcast a transaction. Resending it with the backup key is safe: a
-    /// refused request never reached a node, and a resent transaction is
-    /// recognized by its hash.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "NearRpc is the one place allowed to reach the network"
-    )]
-    pub(crate) async fn send(
+    /// Broadcast a signed transaction directly via JSON-RPC `send_tx`.
+    ///
+    /// Uses raw JSON-RPC instead of `near-api`'s typed `send_tx` wrapper so
+    /// `INVALID_TRANSACTION` preserves the full `error` object (including
+    /// `data.TxExecutionError.InvalidTxError`, which `near-openapi-client`
+    /// discards into `InvalidTransaction({})`) and distinguishes a definitive
+    /// pre-inclusion validation rejection from an ambiguous send failure.
+    ///
+    /// Resending on a refused API key (401/402/403) is safe: a refused request
+    /// never reached a node, and a resent transaction is recognized by its hash.
+    pub(crate) async fn send_tx(
         &self,
-        transaction: impl Fn() -> ExecuteSignedTransaction + Send + Sync,
-    ) -> Result<TransactionResult, ExecuteTransactionError> {
+        signed_transaction: SignedTransaction,
+        wait_until: TxExecutionStatus,
+    ) -> Result<TransactionResult, SendTxError> {
+        let request = JsonRpcRequestForSendTx {
+            id: "0".to_owned(),
+            jsonrpc: "2.0".to_owned(),
+            method: JsonRpcRequestForSendTxMethod::SendTx,
+            params: RpcSendTransactionRequest {
+                signed_tx_base64: signed_transaction.into(),
+                wait_until,
+            },
+        };
         self.with_failover(|network| {
-            let transaction = transaction();
-            async move { transaction.send_to(&network).await }
+            let request = request.clone();
+            async move { send_tx_to_network(&network, &request).await }
         })
         .await
     }
@@ -342,15 +365,218 @@ impl RefusedKey for SignerError {
     }
 }
 
-impl RefusedKey for ExecuteTransactionError {
-    fn refused_status(&self) -> Option<u16> {
-        match self {
-            Self::PreQueryError(error) => error.refused_status(),
-            Self::SignerError(error) => error.refused_status(),
-            Self::TransactionError(error) => error.refused_status(),
-            _ => None,
+#[derive(Debug)]
+pub(crate) enum SendTxError {
+    /// The NEAR RPC node's `send_tx` handler returned `INVALID_TRANSACTION`.
+    /// The transaction never entered a block or mempool. `raw_error` is the
+    /// compact JSON of the JSON-RPC `error` object.
+    ValidationRejected { raw_error: String },
+    /// Any other submission failure (transport, HTTP error, timeout, or
+    /// non-validation JSON-RPC error). The transaction's on-chain fate is
+    /// ambiguous unless `refused_status` is set (key refused before reaching
+    /// the node).
+    Failed {
+        message: String,
+        refused_status: Option<u16>,
+    },
+}
+
+impl SendTxError {
+    fn failed(message: impl Into<String>) -> Self {
+        Self::Failed {
+            message: message.into(),
+            refused_status: None,
         }
     }
+}
+
+impl RefusedKey for SendTxError {
+    fn refused_status(&self) -> Option<u16> {
+        match self {
+            Self::Failed { refused_status, .. } => *refused_status,
+            Self::ValidationRejected { .. } => None,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MinimalSendTxResult {
+    final_execution_status: TxExecutionStatus,
+}
+
+fn is_invalid_transaction(error: &serde_json::Value) -> bool {
+    error.get("name").and_then(serde_json::Value::as_str) == Some("HANDLER_ERROR")
+        && error
+            .get("cause")
+            .and_then(|cause| cause.get("name"))
+            .and_then(serde_json::Value::as_str)
+            == Some("INVALID_TRANSACTION")
+}
+
+fn is_retryable_tx_rpc_error(error: &serde_json::Value) -> bool {
+    error.get("name").and_then(serde_json::Value::as_str) == Some("HANDLER_ERROR")
+        && matches!(
+            error
+                .get("cause")
+                .and_then(|cause| cause.get("name"))
+                .and_then(serde_json::Value::as_str),
+            Some("TIMEOUT_ERROR" | "REQUEST_ROUTED")
+        )
+}
+
+enum SendTxBodyError {
+    ValidationRejected(String),
+    Retryable(String),
+    Fatal(String),
+}
+
+fn decode_send_tx_body(
+    body: &serde_json::Value,
+    wait_until: TxExecutionStatus,
+) -> Result<TransactionResult, SendTxBodyError> {
+    if let Some(error) = body.get("error") {
+        let raw_error = error.to_string();
+        if is_invalid_transaction(error) {
+            return Err(SendTxBodyError::ValidationRejected(raw_error));
+        }
+        if is_retryable_tx_rpc_error(error) {
+            return Err(SendTxBodyError::Retryable(raw_error));
+        }
+        return Err(SendTxBodyError::Fatal(raw_error));
+    }
+
+    let Some(result) = body.get("result") else {
+        return Err(SendTxBodyError::Fatal(format!(
+            "RPC send_tx response missing both result and error: {body}"
+        )));
+    };
+
+    match serde_json::from_value::<RpcTransactionResponse>(result.clone()) {
+        Ok(rpc_response) => {
+            let final_outcome = to_final_execution_outcome(rpc_response);
+            ExecutionFinalResult::try_from(final_outcome)
+                .map(|outcome| TransactionResult::Full(Box::new(outcome)))
+                .map_err(|error| SendTxBodyError::Fatal(error.to_string()))
+        }
+        Err(parse_error) => {
+            if matches!(
+                wait_until,
+                TxExecutionStatus::None | TxExecutionStatus::Included
+            ) {
+                if let Ok(minimal) = serde_json::from_value::<MinimalSendTxResult>(result.clone()) {
+                    return Ok(TransactionResult::Pending {
+                        status: minimal.final_execution_status,
+                    });
+                }
+            }
+            Err(SendTxBodyError::Fatal(format!(
+                "failed to decode send_tx result: {parse_error}"
+            )))
+        }
+    }
+}
+
+async fn send_tx_to_network(
+    network: &NetworkConfig,
+    request: &JsonRpcRequestForSendTx,
+) -> Result<TransactionResult, SendTxError> {
+    let mut last_error = SendTxError::failed("no RPC endpoints are configured");
+    let mut refused = None;
+
+    'endpoint: for endpoint in &network.rpc_endpoints {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(value) = &endpoint.bearer_header {
+            let mut header = match reqwest::header::HeaderValue::from_str(value) {
+                Ok(header) => header,
+                Err(error) => {
+                    last_error = SendTxError::failed(error.to_string());
+                    continue 'endpoint;
+                }
+            };
+            header.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, header.clone());
+            headers.insert(
+                reqwest::header::HeaderName::from_static("x-api-key"),
+                header,
+            );
+        }
+        let http = reqwest::ClientBuilder::new()
+            .connect_timeout(RAW_REQUEST_TIMEOUT)
+            .timeout(RAW_REQUEST_TIMEOUT)
+            .default_headers(headers)
+            .build()
+            .map_err(|error| SendTxError::failed(error.to_string()))?;
+        let url = endpoint.url.as_str().trim_end_matches('/');
+        let attempts = usize::from(endpoint.retries).max(1);
+
+        for attempt in 0..attempts {
+            let response = match http.post(url).json(request).send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    last_error = SendTxError::failed(error.to_string());
+                    if attempt + 1 < attempts {
+                        tokio::time::sleep(endpoint.get_sleep_duration(attempt)).await;
+                    }
+                    continue;
+                }
+            };
+
+            let status = response.status();
+            let status_code = status.as_u16();
+            if is_refusal(status_code) {
+                refused = Some(status_code);
+                last_error = SendTxError::Failed {
+                    message: format!("RPC endpoint refused request with HTTP {status_code}"),
+                    refused_status: refused,
+                };
+                continue 'endpoint;
+            }
+            if !status.is_success() {
+                last_error =
+                    SendTxError::failed(format!("RPC endpoint returned HTTP {status_code}"));
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(endpoint.get_sleep_duration(attempt)).await;
+                }
+                continue;
+            }
+
+            let body: serde_json::Value = match response.json().await {
+                Ok(body) => body,
+                Err(error) => {
+                    last_error = SendTxError::failed(error.to_string());
+                    if attempt + 1 < attempts {
+                        tokio::time::sleep(endpoint.get_sleep_duration(attempt)).await;
+                    }
+                    continue;
+                }
+            };
+
+            match decode_send_tx_body(&body, request.params.wait_until) {
+                Ok(result) => return Ok(result),
+                Err(SendTxBodyError::ValidationRejected(raw_error)) => {
+                    return Err(SendTxError::ValidationRejected { raw_error });
+                }
+                Err(SendTxBodyError::Retryable(raw_error)) => {
+                    last_error = SendTxError::failed(raw_error);
+                    if attempt + 1 < attempts {
+                        tokio::time::sleep(endpoint.get_sleep_duration(attempt)).await;
+                    }
+                }
+                Err(SendTxBodyError::Fatal(message)) => {
+                    return Err(SendTxError::failed(message));
+                }
+            }
+        }
+    }
+
+    if let SendTxError::Failed {
+        ref mut refused_status,
+        ..
+    } = last_error
+    {
+        *refused_status = refused_status.or(refused);
+    }
+    Err(last_error)
 }
 
 /// The request a failed query actually made it to, if it reached one.

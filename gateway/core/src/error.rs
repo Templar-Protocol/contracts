@@ -24,6 +24,11 @@ pub enum GatewayError {
     InvalidSignerKey(String),
     #[error("near transaction failed: {0}")]
     NearTransaction(String),
+    /// The NEAR RPC node refused the signed transaction at pre-inclusion
+    /// validation (`INVALID_TRANSACTION`), so it never entered a block. Carries
+    /// the raw JSON-RPC error payload (preserving `data`/`TxExecutionError`).
+    #[error("near transaction rejected at validation: {0}")]
+    TransactionRejected(String),
     #[error("external service failed: {0}")]
     ExternalService(String),
     #[error("unsupported feature: {0}")]

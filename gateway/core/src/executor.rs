@@ -5,25 +5,24 @@ use near_api::{
     advanced::{
         to_final_execution_outcome,
         tx_rpc::{TransactionStatusRef, TransactionStatusRpc},
-        ExecuteSignedTransaction, RequestBuilder, ResponseHandler, TransactionableOrSigned,
+        RequestBuilder, ResponseHandler,
     },
     errors::{QueryError, SendRequestError},
     types::{
-        crypto::secret_key::ED25519SecretKey,
         transaction::{
             result::{ExecutionFinalResult, TransactionResult},
-            PrepopulateTransaction, SignedTransaction,
+            SignedTransaction,
         },
         TxExecutionStatus,
     },
-    SecretKey, Signer,
 };
 use near_openapi_client::types::{RpcTransactionError, RpcTransactionResponse};
 use templar_gateway_types::{operation::ExecutionOutcome, CryptoHash, ManagedAccountId};
 
 use crate::{
-    near_rpc::failed_request, FinalityPolicy, GatewayError, GatewayResult, NearRpc,
-    PlannedTransaction, PooledSigner, PreparedTransactionResult, SigningKeyLease,
+    near_rpc::{failed_request, SendTxError},
+    FinalityPolicy, GatewayError, GatewayResult, NearRpc, PlannedTransaction, PooledSigner,
+    PreparedTransactionResult, SigningKeyLease,
 };
 
 /// Any waiting level makes a node poll a transaction it has never seen until a
@@ -244,25 +243,6 @@ impl NearOperationExecutor {
     }
 }
 
-#[derive(Debug, Clone)]
-struct PrepopulatedTransactionCarrier(PrepopulateTransaction);
-
-#[async_trait]
-impl near_api::advanced::Transactionable for PrepopulatedTransactionCarrier {
-    fn prepopulated(
-        &self,
-    ) -> Result<PrepopulateTransaction, near_api::errors::ArgumentValidationError> {
-        Ok(self.0.clone())
-    }
-
-    async fn validate_with_network(
-        &self,
-        _network: &near_api::NetworkConfig,
-    ) -> Result<(), near_api::errors::ValidationError> {
-        Ok(())
-    }
-}
-
 #[async_trait]
 impl SignTransaction for NearTransactionSigner {
     async fn lease_next_signing_key(
@@ -310,25 +290,19 @@ impl ExecuteOperation for NearOperationExecutor {
         &self,
         signed_transaction: SignedTransaction,
     ) -> GatewayResult<Option<StepOutcome>> {
-        let prepopulated = PrepopulateTransaction {
-            signer_id: signed_transaction.transaction.signer_id().clone(),
-            receiver_id: signed_transaction.transaction.receiver_id().clone(),
-            actions: signed_transaction.transaction.actions().to_vec(),
-        };
-
-        let signer = null_signer();
         let result: TransactionResult = self
             .rpc
-            .send(|| ExecuteSignedTransaction {
-                transaction: TransactionableOrSigned::Signed((
-                    signed_transaction.clone(),
-                    Box::new(PrepopulatedTransactionCarrier(prepopulated.clone())),
-                )),
-                signer: Arc::clone(&signer),
-                wait_until: self.finality_policy.transaction_status(),
-            })
+            .send_tx(
+                signed_transaction,
+                self.finality_policy.transaction_status(),
+            )
             .await
-            .map_err(|error| GatewayError::NearTransaction(error.to_string()))?;
+            .map_err(|error| match error {
+                SendTxError::ValidationRejected { raw_error } => {
+                    GatewayError::TransactionRejected(raw_error)
+                }
+                SendTxError::Failed { message, .. } => GatewayError::NearTransaction(message),
+            })?;
 
         Ok(result.into_full().map(StepOutcome::from_execution))
     }
@@ -453,17 +427,6 @@ struct MinimalTransactionResponse {
 #[derive(serde::Deserialize)]
 struct MinimalTransactionResult {
     final_execution_status: TxExecutionStatus,
-}
-
-#[allow(
-    clippy::unwrap_used,
-    reason = "zeroed ED25519 secret key is locally constructed and should always parse"
-)]
-fn null_signer() -> Arc<near_api::Signer> {
-    Signer::from_secret_key(SecretKey::ED25519(ED25519SecretKey::from_secret_key(
-        [0; 32],
-    )))
-    .unwrap()
 }
 
 #[cfg(test)]
@@ -823,5 +786,87 @@ mod tests {
             query(&executor).await,
             Err(GatewayError::NearTransaction(_))
         ));
+    }
+
+    /// A NEAR `send_tx` `INVALID_TRANSACTION` rejection carries the specific
+    /// `InvalidTxError` in `error.data` while `error.cause.info` is `{}`.
+    /// `submit_transaction` must preserve the raw JSON-RPC `error` object in
+    /// `GatewayError::TransactionRejected` rather than erasing it to `{}` — and
+    /// must not retry the same signed transaction.
+    #[rstest]
+    #[case::expired(
+        r#"{"jsonrpc":"2.0","id":"0","error":{"name":"HANDLER_ERROR","cause":{"name":"INVALID_TRANSACTION","info":{}},"code":-32000,"data":{"TxExecutionError":{"InvalidTxError":"Expired"}},"message":"Server error"}}"#,
+        "Expired"
+    )]
+    #[case::invalid_nonce(
+        r#"{"jsonrpc":"2.0","id":"0","error":{"name":"HANDLER_ERROR","cause":{"name":"INVALID_TRANSACTION","info":{}},"code":-32000,"data":{"TxExecutionError":{"InvalidTxError":{"InvalidNonce":{"tx_nonce":16,"ak_nonce":17}}}},"message":"Server error"}}"#,
+        "InvalidNonce"
+    )]
+    #[case::not_enough_balance(
+        r#"{"jsonrpc":"2.0","id":"0","error":{"name":"HANDLER_ERROR","cause":{"name":"INVALID_TRANSACTION","info":{}},"code":-32000,"data":{"TxExecutionError":{"InvalidTxError":{"NotEnoughBalance":{"signer_id":"vega.orbit.tmplr.near","balance":"100","cost":"200"}}}},"message":"Server error"}}"#,
+        "NotEnoughBalance"
+    )]
+    #[tokio::test]
+    async fn an_invalid_transaction_preserves_the_raw_json_rpc_error_body(
+        #[case] body: &str,
+        #[case] expected_variant: &str,
+    ) {
+        let server = responding_with(body).await;
+        let executor = executor_over(&[&server], None);
+
+        let Err(error) = executor
+            .submit_transaction(signed_transaction().await)
+            .await
+        else {
+            panic!("INVALID_TRANSACTION must fail");
+        };
+
+        match error {
+            GatewayError::TransactionRejected(raw) => {
+                assert!(
+                    raw.contains(expected_variant),
+                    "expected {expected_variant} in raw JSON-RPC error, got: {raw}"
+                );
+            }
+            other => panic!("expected TransactionRejected, got {other:?}"),
+        }
+        assert_eq!(
+            requests_to(&server).await,
+            1,
+            "an INVALID_TRANSACTION must not resend the same signed transaction"
+        );
+    }
+
+    /// Ambiguous submission errors (timeouts, internal errors, HTTP 5xx) must
+    /// stay `NearTransaction` — never `TransactionRejected` — so the driver
+    /// leaves the step `Submitted` for reconciliation instead of retrying or
+    /// marking it rejected.
+    #[rstest]
+    #[case::timeout(200, TIMEOUT_ERROR)]
+    #[case::internal(200, INTERNAL_ERROR)]
+    #[case::bad_gateway(502, "bad gateway")]
+    #[tokio::test]
+    async fn an_ambiguous_send_error_is_near_transaction_not_validation_rejected(
+        #[case] status: u16,
+        #[case] body: &str,
+    ) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body.to_owned()))
+            .mount(&server)
+            .await;
+        let executor = executor_over(&[&server], None);
+
+        let Err(error) = executor
+            .submit_transaction(signed_transaction().await)
+            .await
+        else {
+            panic!("ambiguous send failure must fail");
+        };
+
+        assert!(
+            matches!(error, GatewayError::NearTransaction(_)),
+            "expected NearTransaction, got {error:?}"
+        );
     }
 }

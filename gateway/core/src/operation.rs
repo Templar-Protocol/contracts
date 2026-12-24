@@ -534,6 +534,27 @@ impl SubmittedCurrentStep<'_> {
         self.store.save_operation(self.operation.clone()).await
     }
 
+    /// Record the step as having been definitively rejected before reaching a
+    /// block (e.g. NEAR `INVALID_TRANSACTION`). Terminal: the step will not be
+    /// left `Submitted` for reconciliation.
+    pub async fn mark_rejected(self) -> GatewayResult<()> {
+        self.operation
+            .record_rejection(self.transaction, self.tx_hash);
+        self.store.save_operation(self.operation.clone()).await
+    }
+
+    /// Replace a definitively rejected submission with a freshly signed retry.
+    /// Safe only when the prior transaction was refused at validation and can
+    /// never enter a block.
+    pub async fn reprepare(self, prepared: PreparedTransactionResult) -> GatewayResult<()> {
+        self.operation.current_step = Some(CurrentStep::Prepared {
+            transaction: prepared.transaction,
+            signed_transaction: Box::new(prepared.signed_transaction),
+            tx_hash: prepared.tx_hash,
+        });
+        self.store.save_operation(self.operation.clone()).await
+    }
+
     pub fn tx_hash(&self) -> CryptoHash {
         self.tx_hash
     }

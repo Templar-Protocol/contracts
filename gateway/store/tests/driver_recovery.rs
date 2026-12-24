@@ -1246,3 +1246,134 @@ async fn prepared_step_signed_with_a_retired_key_is_re_signed_on_a_current_one()
         "the retired key's stored signature must never reach the network"
     );
 }
+
+// ---- definitive validation rejection retry & settlement (covey-2575) ----
+
+/// A definitive pre-inclusion validation rejection (`TransactionRejected`)
+/// triggers exactly one fresh-read re-sign and resubmit under the same key
+/// lease. When the retry succeeds, the operation finishes `Succeeded` with no
+/// orphan `Submitted` step left behind.
+#[tokio::test]
+async fn validation_rejection_retries_once_with_a_fresh_signature_and_succeeds() {
+    let store = Arc::new(MemoryStore::new());
+    let op = stored(true, None, vec![sample_transaction()], vec![]);
+    store.save_operation(op.clone()).await.unwrap();
+
+    let executor = FakeExecutor::new(
+        vec![
+            Err(GatewayError::TransactionRejected(
+                r#"{"name":"HANDLER_ERROR","cause":{"name":"INVALID_TRANSACTION","info":{}},"data":{"TxExecutionError":{"InvalidTxError":"Expired"}}}"#.to_owned(),
+            )),
+            Ok(Some(step_outcome(true))),
+        ],
+        vec![],
+    );
+
+    let result = driver(store.clone(), executor)
+        .execute_remaining_steps(op)
+        .await
+        .unwrap();
+
+    assert_eq!(result.status(), OperationStatus::Succeeded);
+    assert!(result.current_step.is_none());
+    assert_eq!(result.completed_steps.len(), 1);
+    assert!(
+        store
+            .list_incomplete_operation_ids()
+            .await
+            .unwrap()
+            .is_empty(),
+        "a retried and succeeded step must not remain incomplete"
+    );
+}
+
+/// If the single fresh-read retry is also rejected at validation, the driver
+/// marks the step terminally `Rejected` (never leaving it `Submitted` for 48h
+/// reconciliation) and returns `GatewayError::TransactionRejected` with the
+/// raw JSON-RPC error body.
+#[tokio::test]
+async fn repeated_validation_rejection_marks_step_rejected_not_submitted() {
+    let store = Arc::new(MemoryStore::new());
+    let op = stored(true, None, vec![sample_transaction()], vec![]);
+    let op_id = op.id.clone();
+    store.save_operation(op.clone()).await.unwrap();
+
+    let executor = FakeExecutor::new(
+        vec![
+            Err(GatewayError::TransactionRejected(
+                r#"{"data":{"TxExecutionError":{"InvalidTxError":"Expired"}}}"#.to_owned(),
+            )),
+            Err(GatewayError::TransactionRejected(
+                r#"{"data":{"TxExecutionError":{"InvalidTxError":{"NotEnoughBalance":{"balance":"0"}}}}}"#.to_owned(),
+            )),
+        ],
+        vec![],
+    );
+
+    let error = driver(store.clone(), executor)
+        .execute_remaining_steps(op)
+        .await
+        .expect_err("double validation rejection must fail");
+
+    match error {
+        GatewayError::TransactionRejected(detail) => {
+            assert!(
+                detail.contains("NotEnoughBalance"),
+                "expected retry's raw error body, got: {detail}"
+            );
+        }
+        other => panic!("expected TransactionRejected, got {other:?}"),
+    }
+
+    let persisted = store.get_by_id(&op_id).await.unwrap().unwrap();
+    assert_eq!(persisted.status(), OperationStatus::Failed);
+    assert!(
+        matches!(persisted.current_step, Some(CurrentStep::Rejected { .. })),
+        "a definitively rejected step must be persisted as Rejected, not Submitted"
+    );
+    assert!(
+        store
+            .list_incomplete_operation_ids()
+            .await
+            .unwrap()
+            .is_empty(),
+        "a definitively rejected step must not be parked for reconciliation"
+    );
+}
+
+/// An ambiguous submission failure (`NearTransaction`) must NEVER retry — the
+/// first broadcast may already have landed — and must leave the step
+/// `Submitted` for reconciliation.
+#[tokio::test]
+async fn ambiguous_submission_error_does_not_retry_and_leaves_step_submitted() {
+    let store = Arc::new(MemoryStore::new());
+    let op = stored(true, None, vec![sample_transaction()], vec![]);
+    let op_id = op.id.clone();
+    store.save_operation(op.clone()).await.unwrap();
+
+    // Only one canned response: a retry would panic in `FakeExecutor`.
+    let executor = FakeExecutor::new(
+        vec![Err(GatewayError::NearTransaction(
+            "connection reset by peer".to_owned(),
+        ))],
+        vec![],
+    );
+
+    let error = driver(store.clone(), executor)
+        .execute_remaining_steps(op)
+        .await
+        .expect_err("ambiguous submission failure must fail");
+
+    assert!(matches!(error, GatewayError::NearTransaction(_)));
+
+    let persisted = store.get_by_id(&op_id).await.unwrap().unwrap();
+    assert_eq!(persisted.status(), OperationStatus::InProgress);
+    assert!(
+        matches!(persisted.current_step, Some(CurrentStep::Submitted { .. })),
+        "an ambiguous send error must leave the step Submitted for reconciliation"
+    );
+    assert_eq!(
+        store.list_incomplete_operation_ids().await.unwrap(),
+        vec![op_id]
+    );
+}
