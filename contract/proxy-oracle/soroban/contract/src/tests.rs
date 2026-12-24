@@ -292,11 +292,30 @@ fn parity_refresh_resolution_matrix_matches_near_baseline_semantics() {
     let stale = proxy.refresh(&asset.clone());
     assert!(matches!(stale, RefreshStatus::ResolveFailed(_)));
     assert_refresh_failure_event(&env, &proxy, &asset);
+    assert_eq!(
+        legacy_lastprice(&proxy, &asset).unwrap().price,
+        5_000_000_000
+    );
+    assert!(matches!(
+        proxy.get_cached(&asset).unwrap().status,
+        CachedStatus::Accepted(_)
+    ));
+
+    // Once the accepted cache expires past max_age_secs (30s), readers fail
+    // closed and a failed refresh writes ResolveFailed into cache.
+    env.ledger().set_timestamp(131);
     assert!(legacy_lastprice(&proxy, &asset).is_none());
+    let stale_after_expiry = proxy.refresh(&asset.clone());
+    assert!(matches!(
+        stale_after_expiry,
+        RefreshStatus::ResolveFailed(_)
+    ));
+    assert_refresh_failure_event(&env, &proxy, &asset);
     assert!(matches!(
         proxy.get_cached(&asset).unwrap().status,
         CachedStatus::ResolveFailed(_)
     ));
+    env.ledger().set_timestamp(100);
 
     source.clear_price(&asset);
     let unavailable = proxy.refresh(&asset.clone());
@@ -1195,20 +1214,128 @@ fn regressing_median_timestamp_trips_breakers() {
 }
 
 #[test]
-fn source_outage_replaces_accepted_cache() {
-    let (_env, proxy, source, asset) = setup();
+fn source_outage_preserves_fresh_accepted_cache_until_expiry() {
+    let (env, proxy, source, asset) = setup();
     source.set_price(&asset, &5_000_000_000_i128, &100_u64);
     proxy.refresh(&asset.clone());
-    assert!(legacy_lastprice(&proxy, &asset).is_some());
+    assert_eq!(
+        legacy_lastprice(&proxy, &asset).unwrap().price,
+        5_000_000_000
+    );
 
+    env.ledger().set_timestamp(110);
     source.clear_price(&asset);
     let result = proxy.refresh(&asset.clone());
 
     assert!(matches!(result, RefreshStatus::SourceUnavailable));
+    assert_eq!(
+        contract_events(&env, &proxy.address),
+        vec![RefreshFailure {
+            asset: asset.clone(),
+            code: SOURCE_UNAVAILABLE_CODE,
+        }
+        .to_xdr(&env, &proxy.address)]
+    );
+    // Still inside max_age_secs (30s): accepted price remains served and its
+    // original updated_at is not extended.
+    assert_eq!(
+        legacy_lastprice(&proxy, &asset).unwrap().price,
+        5_000_000_000
+    );
+    let cached = proxy.get_cached(&asset).unwrap();
+    assert_eq!(cached.updated_at, 100);
+    assert!(matches!(cached.status, CachedStatus::Accepted(_)));
+
+    // Past max_age_secs (131 - 100 > 30): reads fail closed and refresh writes
+    // the failure status to cache.
+    env.ledger().set_timestamp(131);
+    assert!(legacy_lastprice(&proxy, &asset).is_none());
+    let expired_result = proxy.refresh(&asset.clone());
+    assert!(matches!(expired_result, RefreshStatus::SourceUnavailable));
+    let expired_cached = proxy.get_cached(&asset).unwrap();
+    assert_eq!(expired_cached.updated_at, 131);
+    assert!(matches!(
+        expired_cached.status,
+        CachedStatus::ResolveFailed(SOURCE_UNAVAILABLE_CODE)
+    ));
+}
+
+#[test]
+fn quorum_failure_preserves_fresh_accepted_cache_until_expiry() {
+    let (env, proxy, source, asset) = setup();
+    source.set_price(&asset, &5_000_000_000_i128, &100_u64);
+    assert!(matches!(proxy.refresh(&asset), RefreshStatus::Accepted(_)));
+
+    env.ledger().set_timestamp(110);
+    source.clients[2].clear_price(&asset);
+    let result = proxy.refresh(&asset);
+
+    assert!(matches!(
+        result,
+        RefreshStatus::ResolveFailed(AGGREGATION_FAILED_CODE)
+    ));
+    assert_eq!(
+        legacy_lastprice(&proxy, &asset).unwrap().price,
+        5_000_000_000
+    );
+    let cached = proxy.get_cached(&asset).unwrap();
+    assert_eq!(cached.updated_at, 100);
+    assert!(matches!(cached.status, CachedStatus::Accepted(_)));
+
+    env.ledger().set_timestamp(131);
+    assert!(legacy_lastprice(&proxy, &asset).is_none());
+    let expired = proxy.refresh(&asset);
+    assert!(matches!(
+        expired,
+        RefreshStatus::ResolveFailed(AGGREGATION_FAILED_CODE)
+    ));
+    assert!(matches!(
+        proxy.get_cached(&asset).unwrap().status,
+        CachedStatus::ResolveFailed(AGGREGATION_FAILED_CODE)
+    ));
+}
+
+#[test]
+fn blocked_and_storage_failure_immediately_overwrite_fresh_accepted_cache() {
+    let (env, proxy, source, asset) = setup();
+    proxy.configure_breakers(&asset, &0, &2);
+    proxy.add_breaker(
+        &asset,
+        &CircuitBreakerConfig::StepwiseChange(SorobanStepwiseChangeConfig {
+            max_relative_change: SorobanDecimal::from_decimal(&env, Decimal::ONE_HALF),
+        }),
+    );
+    source.set_price(&asset, &5_000_000_000_i128, &100_u64);
+    assert!(matches!(proxy.refresh(&asset), RefreshStatus::Accepted(_)));
+
+    // Enforced circuit breaker trip must overwrite the fresh Accepted cache immediately.
+    env.ledger().set_timestamp(101);
+    source.set_price(&asset, &10_000_000_000_i128, &101_u64);
+    assert!(matches!(proxy.refresh(&asset), RefreshStatus::Blocked(2)));
     assert!(legacy_lastprice(&proxy, &asset).is_none());
     assert!(matches!(
         proxy.get_cached(&asset).unwrap().status,
-        CachedStatus::ResolveFailed(SOURCE_UNAVAILABLE_CODE)
+        CachedStatus::Blocked(2)
+    ));
+
+    // Storage failure (missing Base) must also fail closed immediately.
+    let (env2, proxy2, source2, asset2) = setup();
+    source2.set_price(&asset2, &5_000_000_000_i128, &100_u64);
+    assert!(matches!(
+        proxy2.refresh(&asset2),
+        RefreshStatus::Accepted(_)
+    ));
+    env2.as_contract(&proxy2.address, || {
+        env2.storage().instance().remove(&DataKey::Base);
+    });
+    assert!(matches!(
+        proxy2.refresh(&asset2),
+        RefreshStatus::ResolveFailed(STORAGE_FAILED_CODE)
+    ));
+    assert!(legacy_lastprice(&proxy2, &asset2).is_none());
+    assert!(matches!(
+        proxy2.get_cached(&asset2).unwrap().status,
+        CachedStatus::ResolveFailed(STORAGE_FAILED_CODE)
     ));
 }
 

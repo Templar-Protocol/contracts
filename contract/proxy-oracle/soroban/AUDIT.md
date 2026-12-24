@@ -129,8 +129,10 @@ or enforced automatic breaker blocks the asset, while retaining historical
 records independent of freshness otherwise. Every candidate is evaluated by
 breakers before source time may advance cache/history. A non-advancing
 candidate still serves the prior aggregate, and `RefreshEvaluated` records the
-candidate when it differs. A failed or blocked refresh replaces the cached
-result.
+candidate when it differs. Blocked and storage-error refreshes immediately
+replace an accepted cache; source/aggregation failures preserve an unexpired
+accepted cache (without extending `updated_at`) so it expires at `max_age_secs`,
+and write `ResolveFailed` once expired or absent.
 Every persisted breaker set is semantically valid.
 
 **Artifact and rehearsal evidence.** A release is one clean-source,
