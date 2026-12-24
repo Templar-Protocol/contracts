@@ -18,6 +18,36 @@ const STORAGE_MIN: &str = "1250000000000000000000";
 
 #[tokio::test]
 async fn market_create_plans_storage_registration_for_each_nep141_asset() {
+    let (ctx, _server) = mock_storage_context().await;
+
+    let request = market_create_request();
+
+    let plan = <Dispatch as PlanWrite<market::Create, GatewayContext>>::plan(request, ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(plan.steps.len(), 3);
+    assert_eq!(plan.steps[0].receiver_id.as_str(), "registry.testnet");
+    for (step, token) in plan.steps[1..]
+        .iter()
+        .zip(["usdt.testnet", "collateral.testnet"])
+    {
+        assert_eq!(step.receiver_id.as_str(), token);
+        let [Action::FunctionCall(call)] = step.actions.as_slice() else {
+            panic!("expected one storage_deposit FunctionCall for {token}");
+        };
+        assert_eq!(call.method_name, "storage_deposit");
+        let args: Value = serde_json::from_slice(&call.args).unwrap();
+        assert_eq!(args["account_id"], "market.registry.testnet");
+        assert_eq!(args["registration_only"], true);
+        assert_eq!(
+            call.deposit.as_yoctonear(),
+            STORAGE_MIN.parse::<u128>().unwrap()
+        );
+    }
+}
+
+async fn mock_storage_context() -> (GatewayContext, MockServer) {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(|request: &wiremock::Request| {
@@ -26,9 +56,7 @@ async fn market_create_plans_storage_registration_for_each_nep141_asset() {
             assert_eq!(rpc["params"]["request_type"], "call_function");
             let view = rpc["params"]["method_name"].as_str().unwrap();
             let value = match view {
-                "storage_balance_bounds" => {
-                    json!({ "min": STORAGE_MIN, "max": null })
-                }
+                "storage_balance_bounds" => json!({ "min": STORAGE_MIN, "max": null }),
                 "storage_balance_of" => Value::Null,
                 other => panic!("unexpected storage view: {other}"),
             };
@@ -49,8 +77,10 @@ async fn market_create_plans_storage_registration_for_each_nep141_asset() {
 
     let mut network = NetworkConfig::from_rpc_url("test", server.uri().parse().unwrap());
     network.rpc_endpoints[0] = RPCEndpoint::new(server.uri().parse().unwrap()).with_retries(1);
-    let ctx = GatewayContext::new(network).unwrap();
+    (GatewayContext::new(network).unwrap(), server)
+}
 
+fn market_create_request() -> WriteRequest<market::Create> {
     let configuration: templar_common::market::MarketConfiguration = serde_json::from_value(json!({
         "time_chunk_configuration": {"duration_ms": "600000"},
         "borrow_asset": {"Nep141": "usdt.testnet"},
@@ -86,7 +116,7 @@ async fn market_create_plans_storage_registration_for_each_nep141_asset() {
     }))
     .unwrap();
 
-    let request = WriteRequest {
+    WriteRequest {
         signer_account_id: ManagedAccountId::from("signer.testnet".parse::<AccountId>().unwrap()),
         idempotency_key: None,
         body: market::Create {
@@ -100,29 +130,5 @@ async fn market_create_plans_storage_registration_for_each_nep141_asset() {
             },
             configuration,
         },
-    };
-
-    let plan = <Dispatch as PlanWrite<market::Create, GatewayContext>>::plan(request, ctx)
-        .await
-        .unwrap();
-
-    assert_eq!(plan.steps.len(), 3);
-    assert_eq!(plan.steps[0].receiver_id.as_str(), "registry.testnet");
-    for (step, token) in plan.steps[1..]
-        .iter()
-        .zip(["usdt.testnet", "collateral.testnet"])
-    {
-        assert_eq!(step.receiver_id.as_str(), token);
-        let [Action::FunctionCall(call)] = step.actions.as_slice() else {
-            panic!("expected one storage_deposit FunctionCall for {token}");
-        };
-        assert_eq!(call.method_name, "storage_deposit");
-        let args: Value = serde_json::from_slice(&call.args).unwrap();
-        assert_eq!(args["account_id"], "market.registry.testnet");
-        assert_eq!(args["registration_only"], true);
-        assert_eq!(
-            call.deposit.as_yoctonear(),
-            STORAGE_MIN.parse::<u128>().unwrap()
-        );
     }
 }
