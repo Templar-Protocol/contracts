@@ -3,6 +3,8 @@
 // would couple tests to internal diagnostic formatting.
 #![allow(clippy::should_panic_without_expect)]
 
+extern crate std;
+
 use super::*;
 
 use alloc::vec;
@@ -2139,4 +2141,543 @@ fn direct_governed_mutation_requires_governance_auth() {
     );
 
     assert!(result.is_err());
+}
+
+#[contract]
+struct DepthRelay;
+
+#[contractimpl]
+impl DepthRelay {
+    pub fn forward(
+        env: Env,
+        chain: Vec<Address>,
+        index: u32,
+        proxy: Address,
+        asset: Asset,
+    ) -> RefreshStatus {
+        if let Some(next) = chain.get(index) {
+            DepthRelayClient::new(&env, &next).forward(&chain, &(index + 1), &proxy, &asset)
+        } else {
+            SorobanProxyOracleClient::new(&env, &proxy).refresh(&asset)
+        }
+    }
+}
+
+#[derive(Clone)]
+#[contracttype]
+enum ForwardKey {
+    Inner,
+}
+
+#[contract]
+struct ForwardingPriceFeed;
+
+#[contractimpl]
+impl ForwardingPriceFeed {
+    pub fn init(env: Env, inner: Address) {
+        env.storage().instance().set(&ForwardKey::Inner, &inner);
+    }
+}
+
+#[contractimpl]
+impl PriceFeedTrait for ForwardingPriceFeed {
+    fn base(env: Env) -> Asset {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        PriceFeedClient::new(&env, &inner).base()
+    }
+
+    fn assets(env: Env) -> Vec<Asset> {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        PriceFeedClient::new(&env, &inner).assets()
+    }
+
+    fn decimals(env: Env) -> u32 {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        PriceFeedClient::new(&env, &inner).decimals()
+    }
+
+    fn resolution(env: Env) -> u32 {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        PriceFeedClient::new(&env, &inner).resolution()
+    }
+
+    fn price(env: Env, asset: Asset, timestamp: u64) -> Option<PriceData> {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        PriceFeedClient::new(&env, &inner).price(&asset, &timestamp)
+    }
+
+    fn prices(env: Env, asset: Asset, records: u32) -> Option<Vec<PriceData>> {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        PriceFeedClient::new(&env, &inner).prices(&asset, &records)
+    }
+
+    fn lastprice(env: Env, asset: Asset) -> Option<PriceData> {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        PriceFeedClient::new(&env, &inner).lastprice(&asset)
+    }
+}
+
+#[soroban_sdk::contracterror]
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum MockFeedError {
+    Paused = 77,
+}
+
+#[derive(Clone)]
+#[contracttype]
+enum FailingFeedKey {
+    Base,
+    Mode,
+}
+
+#[derive(Clone, Copy)]
+#[contracttype]
+enum FailingFeedMode {
+    ContractError,
+    Trap,
+}
+
+#[contract]
+struct FailingPriceFeed;
+
+#[contractimpl]
+impl FailingPriceFeed {
+    pub fn init(env: Env, base: Asset, mode: FailingFeedMode) {
+        env.storage().instance().set(&FailingFeedKey::Base, &base);
+        env.storage().instance().set(&FailingFeedKey::Mode, &mode);
+    }
+
+    pub fn set_mode(env: Env, mode: FailingFeedMode) {
+        env.storage().instance().set(&FailingFeedKey::Mode, &mode);
+    }
+}
+
+#[contractimpl]
+impl PriceFeedTrait for FailingPriceFeed {
+    fn base(env: Env) -> Asset {
+        env.storage().instance().get(&FailingFeedKey::Base).unwrap()
+    }
+
+    fn assets(env: Env) -> Vec<Asset> {
+        Vec::new(&env)
+    }
+
+    fn decimals(_env: Env) -> u32 {
+        8
+    }
+
+    fn resolution(_env: Env) -> u32 {
+        1
+    }
+
+    fn price(_env: Env, asset: Asset, timestamp: u64) -> Option<PriceData> {
+        let _ = (asset, timestamp);
+        None
+    }
+
+    fn prices(_env: Env, asset: Asset, records: u32) -> Option<Vec<PriceData>> {
+        let _ = (asset, records);
+        None
+    }
+
+    fn lastprice(env: Env, asset: Asset) -> Option<PriceData> {
+        let _ = asset;
+        let mode: FailingFeedMode = env.storage().instance().get(&FailingFeedKey::Mode).unwrap();
+        match mode {
+            FailingFeedMode::ContractError => env.panic_with_error(MockFeedError::Paused),
+            FailingFeedMode::Trap => panic!("unexpected source trap"),
+        }
+    }
+}
+
+fn build_relay_chain(env: &Env, hops: usize) -> Vec<Address> {
+    let mut chain = Vec::new(env);
+    for _ in 0..hops {
+        chain.push_back(env.register(DepthRelay, ()));
+    }
+    chain
+}
+
+fn run_with_large_stack(f: impl FnOnce() + Send + 'static) {
+    // 99 nested native test-host frames in an unoptimized debug build exceed
+    // Rust's 2 MiB default test thread stack before reaching Soroban's host
+    // depth limit (100).
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn test thread")
+        .join()
+        .expect("depth-limit test thread panicked");
+}
+
+#[test]
+fn refresh_at_host_depth_limit_aborts_without_poisoning_cache() {
+    run_with_large_stack(|| {
+        let (env, proxy, source, asset) = setup();
+        source.set_price(&asset, &5_000_000_000_i128, &100_u64);
+        assert!(matches!(proxy.refresh(&asset), RefreshStatus::Accepted(_)));
+        assert_eq!(
+            legacy_lastprice(&proxy, &asset).unwrap().price,
+            5_000_000_000
+        );
+
+        env.cost_estimate().disable_resource_limits();
+        env.cost_estimate().budget().reset_unlimited();
+
+        // 98 relay frames + refresh (frame 99) + 1-hop source (frame 100) fits the
+        // Soroban DEFAULT_HOST_DEPTH_LIMIT (100) and succeeds.
+        let chain_98 = build_relay_chain(&env, 98);
+        let entry_98 = DepthRelayClient::new(&env, &chain_98.get(0).unwrap());
+        assert!(matches!(
+            entry_98.forward(&chain_98, &1, &proxy.address, &asset),
+            RefreshStatus::Accepted(_)
+        ));
+
+        // 99 relay frames put refresh at frame 100, so every source call hits
+        // DEFAULT_HOST_DEPTH_LIMIT. Refresh must trap and roll back rather than
+        // overwriting the accepted cache with SourceUnavailable.
+        let chain_99 = build_relay_chain(&env, 99);
+        let entry_99 = DepthRelayClient::new(&env, &chain_99.get(0).unwrap());
+        let depth_err = entry_99.try_forward(&chain_99, &1, &proxy.address, &asset);
+        assert_eq!(
+            depth_err.err(),
+            Some(Ok(soroban_sdk::Error::from_contract_error(
+                ContractError::SourceUnavailable as u32
+            )))
+        );
+        assert_eq!(
+            legacy_lastprice(&proxy, &asset).unwrap().price,
+            5_000_000_000
+        );
+        assert!(matches!(
+            proxy.get_cached(&asset).unwrap().status,
+            CachedStatus::Accepted(_)
+        ));
+    });
+}
+
+#[test]
+fn refresh_near_depth_limit_aborts_instead_of_censoring_deeper_source() {
+    run_with_large_stack(|| {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set(LedgerInfo {
+            timestamp: 100,
+            protocol_version: 25,
+            sequence_number: 100,
+            ..Default::default()
+        });
+        let governance = Address::generate(&env);
+        let base = Asset::Other(Symbol::new(&env, "USD"));
+        let asset = Asset::Other(Symbol::new(&env, "BTC"));
+
+        let (low_source_id, low_source) = register_mock_source(&env, &base);
+        let (high_source_id, high_source) = register_mock_source(&env, &base);
+        let (inner_id, inner) = register_mock_source(&env, &base);
+        let deep_id = env.register(ForwardingPriceFeed, ());
+        ForwardingPriceFeedClient::new(&env, &deep_id).init(&inner_id);
+
+        low_source.set_price(&asset, &5_000_000_000_i128, &100_u64);
+        inner.set_price(&asset, &5_100_000_000_i128, &100_u64);
+        high_source.set_price(&asset, &9_000_000_000_i128, &100_u64);
+
+        let proxy_id = env.register(SorobanProxyOracle, (&governance, &base));
+        let proxy = SorobanProxyOracleClient::new(&env, &proxy_id);
+        let sources = Vec::from_array(
+            &env,
+            [
+                SourceConfig {
+                    oracle: low_source_id,
+                    asset: asset.clone(),
+                },
+                SourceConfig {
+                    oracle: deep_id,
+                    asset: asset.clone(),
+                },
+                SourceConfig {
+                    oracle: high_source_id,
+                    asset: asset.clone(),
+                },
+            ],
+        );
+        proxy.set_proxy(
+            &asset,
+            &ProxyConfig {
+                sources,
+                min_sources: 2,
+                max_age_secs: Some(30),
+                max_clock_drift_secs: Some(5),
+            },
+        );
+
+        // Top-level refresh aggregates all 3 sources -> median is 5_100_000_000.
+        assert!(matches!(proxy.refresh(&asset), RefreshStatus::Accepted(_)));
+        assert_eq!(
+            legacy_lastprice(&proxy, &asset).unwrap().price,
+            5_100_000_000
+        );
+
+        // At 98 relays, shallow sources fit (frame 100) while the 2-hop source's
+        // inner call exceeds DEFAULT_HOST_DEPTH_LIMIT. Refresh must abort instead
+        // of dropping the deeper source and accepting the 2-source MedianLow.
+        env.cost_estimate().disable_resource_limits();
+        env.cost_estimate().budget().reset_unlimited();
+        let chain_98 = build_relay_chain(&env, 98);
+        let entry_98 = DepthRelayClient::new(&env, &chain_98.get(0).unwrap());
+        assert_eq!(
+            entry_98
+                .try_forward(&chain_98, &1, &proxy.address, &asset)
+                .err(),
+            Some(Ok(soroban_sdk::Error::from_contract_error(
+                ContractError::SourceUnavailable as u32
+            )))
+        );
+        assert_eq!(
+            legacy_lastprice(&proxy, &asset).unwrap().price,
+            5_100_000_000
+        );
+    });
+}
+
+#[contract]
+struct ContractErrorForwardingPriceFeed;
+
+#[contractimpl]
+impl ContractErrorForwardingPriceFeed {
+    pub fn init(env: Env, inner: Address) {
+        env.storage().instance().set(&ForwardKey::Inner, &inner);
+    }
+}
+
+#[contractimpl]
+impl PriceFeedTrait for ContractErrorForwardingPriceFeed {
+    fn base(env: Env) -> Asset {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        match PriceFeedClient::new(&env, &inner).try_base() {
+            Ok(Ok(value)) => value,
+            _ => env.panic_with_error(MockFeedError::Paused),
+        }
+    }
+
+    fn assets(env: Env) -> Vec<Asset> {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        PriceFeedClient::new(&env, &inner).assets()
+    }
+
+    fn decimals(env: Env) -> u32 {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        match PriceFeedClient::new(&env, &inner).try_decimals() {
+            Ok(Ok(value)) => value,
+            _ => env.panic_with_error(MockFeedError::Paused),
+        }
+    }
+
+    fn resolution(env: Env) -> u32 {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        PriceFeedClient::new(&env, &inner).resolution()
+    }
+
+    fn price(env: Env, asset: Asset, timestamp: u64) -> Option<PriceData> {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        PriceFeedClient::new(&env, &inner).price(&asset, &timestamp)
+    }
+
+    fn prices(env: Env, asset: Asset, records: u32) -> Option<Vec<PriceData>> {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        PriceFeedClient::new(&env, &inner).prices(&asset, &records)
+    }
+
+    fn lastprice(env: Env, asset: Asset) -> Option<PriceData> {
+        let inner: Address = env.storage().instance().get(&ForwardKey::Inner).unwrap();
+        match PriceFeedClient::new(&env, &inner).try_lastprice(&asset) {
+            Ok(Ok(value)) => value,
+            _ => env.panic_with_error(MockFeedError::Paused),
+        }
+    }
+}
+
+#[test]
+fn refresh_near_depth_limit_aborts_when_forwarding_source_converts_depth_error_to_contract_error() {
+    run_with_large_stack(|| {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set(LedgerInfo {
+            timestamp: 100,
+            protocol_version: 25,
+            sequence_number: 100,
+            ..Default::default()
+        });
+        let governance = Address::generate(&env);
+        let base = Asset::Other(Symbol::new(&env, "USD"));
+        let asset = Asset::Other(Symbol::new(&env, "BTC"));
+
+        let (low_source_id, low_source) = register_mock_source(&env, &base);
+        let (high_source_id, high_source) = register_mock_source(&env, &base);
+        let (inner_id, inner) = register_mock_source(&env, &base);
+        let deep_id = env.register(ContractErrorForwardingPriceFeed, ());
+        ContractErrorForwardingPriceFeedClient::new(&env, &deep_id).init(&inner_id);
+
+        low_source.set_price(&asset, &5_000_000_000_i128, &100_u64);
+        inner.set_price(&asset, &5_100_000_000_i128, &100_u64);
+        high_source.set_price(&asset, &9_000_000_000_i128, &100_u64);
+
+        let proxy_id = env.register(SorobanProxyOracle, (&governance, &base));
+        let proxy = SorobanProxyOracleClient::new(&env, &proxy_id);
+        let sources = Vec::from_array(
+            &env,
+            [
+                SourceConfig {
+                    oracle: low_source_id,
+                    asset: asset.clone(),
+                },
+                SourceConfig {
+                    oracle: deep_id,
+                    asset: asset.clone(),
+                },
+                SourceConfig {
+                    oracle: high_source_id,
+                    asset: asset.clone(),
+                },
+            ],
+        );
+        proxy.set_proxy(
+            &asset,
+            &ProxyConfig {
+                sources,
+                min_sources: 2,
+                max_age_secs: Some(30),
+                max_clock_drift_secs: Some(5),
+            },
+        );
+
+        assert!(matches!(proxy.refresh(&asset), RefreshStatus::Accepted(_)));
+        assert_eq!(
+            legacy_lastprice(&proxy, &asset).unwrap().price,
+            5_100_000_000
+        );
+
+        // Even when the 2-hop forwarding source catches its nested try_base
+        // depth failure and raises a typed #[contracterror], refresh must
+        // abort rather than omitting the deeper source and caching a biased
+        // 2-source aggregate.
+        env.cost_estimate().disable_resource_limits();
+        env.cost_estimate().budget().reset_unlimited();
+        let chain_98 = build_relay_chain(&env, 98);
+        let entry_98 = DepthRelayClient::new(&env, &chain_98.get(0).unwrap());
+        assert_eq!(
+            entry_98
+                .try_forward(&chain_98, &1, &proxy.address, &asset)
+                .err(),
+            Some(Ok(soroban_sdk::Error::from_contract_error(
+                ContractError::SourceUnavailable as u32
+            )))
+        );
+        assert_eq!(
+            legacy_lastprice(&proxy, &asset).unwrap().price,
+            5_100_000_000
+        );
+    });
+}
+
+#[test]
+fn refresh_degrades_on_none_source_but_aborts_on_erroring_or_trapping_source() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set(LedgerInfo {
+        timestamp: 100,
+        protocol_version: 25,
+        sequence_number: 100,
+        ..Default::default()
+    });
+    let governance = Address::generate(&env);
+    let base = Asset::Other(Symbol::new(&env, "USD"));
+    let asset = Asset::Other(Symbol::new(&env, "BTC"));
+
+    let (primary_id, primary) = register_mock_source(&env, &base);
+    let (secondary_id, secondary) = register_mock_source(&env, &base);
+    let (absent_id, _absent) = register_mock_source(&env, &base);
+
+    primary.set_price(&asset, &5_000_000_000_i128, &100_u64);
+    secondary.set_price(&asset, &5_200_000_000_i128, &100_u64);
+
+    let proxy_id = env.register(SorobanProxyOracle, (&governance, &base));
+    let proxy = SorobanProxyOracleClient::new(&env, &proxy_id);
+    proxy.set_proxy(
+        &asset,
+        &ProxyConfig {
+            sources: Vec::from_array(
+                &env,
+                [
+                    SourceConfig {
+                        oracle: primary_id.clone(),
+                        asset: asset.clone(),
+                    },
+                    SourceConfig {
+                        oracle: secondary_id.clone(),
+                        asset: asset.clone(),
+                    },
+                    SourceConfig {
+                        oracle: absent_id,
+                        asset: asset.clone(),
+                    },
+                ],
+            ),
+            min_sources: 2,
+            max_age_secs: Some(30),
+            max_clock_drift_secs: Some(5),
+        },
+    );
+
+    // Compliant SEP-40 source returning None degrades cleanly; quorum passes.
+    assert!(matches!(proxy.refresh(&asset), RefreshStatus::Accepted(_)));
+    assert_eq!(
+        legacy_lastprice(&proxy, &asset).unwrap().price,
+        5_000_000_000
+    );
+
+    let failing_id = env.register(FailingPriceFeed, ());
+    let failing = FailingPriceFeedClient::new(&env, &failing_id);
+    failing.init(&base, &FailingFeedMode::ContractError);
+    proxy.set_proxy(
+        &asset,
+        &ProxyConfig {
+            sources: Vec::from_array(
+                &env,
+                [
+                    SourceConfig {
+                        oracle: primary_id,
+                        asset: asset.clone(),
+                    },
+                    SourceConfig {
+                        oracle: secondary_id,
+                        asset: asset.clone(),
+                    },
+                    SourceConfig {
+                        oracle: failing_id,
+                        asset: asset.clone(),
+                    },
+                ],
+            ),
+            min_sources: 2,
+            max_age_secs: Some(30),
+            max_clock_drift_secs: Some(5),
+        },
+    );
+
+    // Both typed #[contracterror] and raw traps abort refresh atomically.
+    assert_eq!(
+        proxy.try_refresh(&asset).err(),
+        Some(Ok(soroban_sdk::Error::from_contract_error(
+            ContractError::SourceUnavailable as u32
+        )))
+    );
+    failing.set_mode(&FailingFeedMode::Trap);
+    assert_eq!(
+        proxy.try_refresh(&asset).err(),
+        Some(Ok(soroban_sdk::Error::from_contract_error(
+            ContractError::SourceUnavailable as u32
+        )))
+    );
+    assert!(proxy.get_cached(&asset).is_none());
 }

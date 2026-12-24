@@ -4,11 +4,11 @@ extern crate alloc;
 
 use alloc::vec::Vec as AllocVec;
 
-use soroban_sdk::Env;
+use soroban_sdk::{Env, Error, InvokeError};
 use templar_primitives::Nanoseconds;
 use templar_proxy_oracle_kernel::Price;
 use templar_proxy_oracle_soroban_common::{
-    Asset, NormalizedPrice, PriceFeedClient, ProxyConfig, SourceConfig,
+    Asset, ContractError, NormalizedPrice, PriceFeedClient, ProxyConfig, SourceConfig,
 };
 
 use crate::{
@@ -182,13 +182,29 @@ fn status_to_cached(status: &RefreshStatus) -> Option<CachedStatus> {
 
 fn source_kernel_price(env: &Env, source: SourceConfig, expected_base: &Asset) -> Option<Price> {
     let client = PriceFeedClient::new(env, &source.oracle);
-    let base = client.try_base().ok()?.ok()?;
+    let base = unwrap_source_call(env, client.try_base())?;
     if &base != expected_base {
         return None;
     }
-    let decimals = client.try_decimals().ok()?.ok()?;
-    let price = client.try_lastprice(&source.asset).ok()?.ok()??;
+    let decimals = unwrap_source_call(env, client.try_decimals())?;
+    let price = unwrap_source_call(env, client.try_lastprice(&source.asset))??;
     source_price_to_kernel(price, decimals).ok()
+}
+
+fn unwrap_source_call<T, C>(
+    env: &Env,
+    result: Result<Result<T, C>, Result<Error, InvokeError>>,
+) -> Option<T> {
+    match result {
+        Ok(Ok(value)) => Some(value),
+        // Source returned a value whose XDR shape does not match SEP-40.
+        Ok(Err(_)) => None,
+        // Any cross-contract invocation failure (Soroban host call-depth
+        // exhaustion, raw Wasm trap, or source/wrapper contract error) aborts
+        // the refresh atomically so callers cannot induce outages or censor
+        // deeper forwarding sources via call-stack depth manipulation.
+        Err(_) => env.panic_with_error(ContractError::SourceUnavailable),
+    }
 }
 
 pub fn cached_accepted_no_older_than(
