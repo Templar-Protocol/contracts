@@ -36,6 +36,27 @@ fn rejects_insecure_websocket_url() {
 }
 
 #[test]
+fn trims_whitespace_around_api_token() {
+    let config = LazerSourceConfig::new(
+        "wss://example.com/v1/stream".parse().expect("valid URL"),
+        RedactedString::from("  secret-token\n"),
+        LazerSubscriptionConfig {
+            channel: "fixed_rate@200ms".to_owned(),
+            max_payload_age: Duration::from_secs(5),
+        },
+    )
+    .expect("surrounding whitespace should be trimmed");
+
+    assert_eq!(config.api_token.as_ref(), "secret-token");
+    let authorization = HeaderValue::from_str(&format!("Bearer {}", config.api_token.as_ref()))
+        .expect("trimmed token should form a valid authorization header");
+    assert_eq!(
+        authorization.to_str().expect("ASCII header"),
+        "Bearer secret-token"
+    );
+}
+
+#[test]
 fn rejects_empty_api_token() {
     let error = LazerSourceConfig::new(
         "wss://example.com/v1/stream".parse().expect("valid URL"),
