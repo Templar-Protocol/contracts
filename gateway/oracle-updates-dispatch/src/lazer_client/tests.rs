@@ -38,7 +38,7 @@ fn live_config_from_env() -> (LazerSourceConfig, Vec<u32>) {
         .expect("valid Pyth Lazer websocket URL");
     let config = LazerSourceConfig::new(
         url,
-        RedactedString::from(token),
+        &RedactedString::from(token),
         LazerSubscriptionConfig {
             channel: "fixed_rate@200ms".to_owned(),
             max_payload_age: Duration::from_secs(5),
@@ -67,7 +67,7 @@ impl Crypto for TestCrypto {
 fn test_config(max_payload_age: Duration) -> LazerSourceConfig {
     LazerSourceConfig::new(
         "wss://example.com/v1/stream".parse().expect("valid URL"),
-        RedactedString::from("secret-token"),
+        &RedactedString::from("secret-token"),
         LazerSubscriptionConfig {
             channel: "fixed_rate@200ms".to_owned(),
             max_payload_age,

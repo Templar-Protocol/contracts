@@ -83,13 +83,14 @@ pub struct LazerSubscriptionConfig {
 impl LazerSourceConfig {
     pub fn new(
         ws_url: Url,
-        api_token: RedactedString,
+        api_token: &RedactedString,
         subscription: LazerSubscriptionConfig,
     ) -> LazerResult<Self> {
         if ws_url.scheme() != "wss" {
             return Err(LazerClientError::InsecureWebSocketUrl);
         }
-        if api_token.trim().is_empty() {
+        let api_token = api_token.trim();
+        if api_token.is_empty() {
             return Err(LazerClientError::EmptyApiToken);
         }
         if subscription.max_payload_age.is_zero() {
@@ -99,7 +100,7 @@ impl LazerSourceConfig {
         let channel = parse_channel(subscription.channel)?;
         Ok(Self {
             ws_url,
-            api_token,
+            api_token: RedactedString::from(api_token),
             channel,
             max_payload_age,
         })

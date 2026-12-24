@@ -156,7 +156,7 @@ mod args {
             })?;
             LazerSourceConfig::new(
                 self.pyth_lazer_ws_url.clone(),
-                api_token,
+                &api_token,
                 LazerSubscriptionConfig {
                     channel: self.pyth_lazer_channel.clone(),
                     max_payload_age: Duration::from_millis(self.pyth_lazer_max_payload_age_ms),
