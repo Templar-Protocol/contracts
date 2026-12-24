@@ -6,7 +6,7 @@ use super::*;
 fn accepts_a_supported_channel() {
     let config = LazerSourceConfig::new(
         "wss://example.com/v1/stream".parse().expect("valid URL"),
-        RedactedString::from("secret-token"),
+        &RedactedString::from("secret-token"),
         LazerSubscriptionConfig {
             channel: "fixed_rate@200ms".to_owned(),
             max_payload_age: Duration::from_secs(5),
@@ -24,7 +24,7 @@ fn accepts_a_supported_channel() {
 fn rejects_insecure_websocket_url() {
     let error = LazerSourceConfig::new(
         "ws://example.com/v1/stream".parse().expect("valid URL"),
-        RedactedString::from("secret-token"),
+        &RedactedString::from("secret-token"),
         LazerSubscriptionConfig {
             channel: "fixed_rate@200ms".to_owned(),
             max_payload_age: Duration::from_secs(5),
@@ -39,7 +39,7 @@ fn rejects_insecure_websocket_url() {
 fn trims_whitespace_around_api_token() {
     let config = LazerSourceConfig::new(
         "wss://example.com/v1/stream".parse().expect("valid URL"),
-        RedactedString::from("  secret-token\n"),
+        &RedactedString::from("  secret-token\n"),
         LazerSubscriptionConfig {
             channel: "fixed_rate@200ms".to_owned(),
             max_payload_age: Duration::from_secs(5),
@@ -60,7 +60,7 @@ fn trims_whitespace_around_api_token() {
 fn rejects_empty_api_token() {
     let error = LazerSourceConfig::new(
         "wss://example.com/v1/stream".parse().expect("valid URL"),
-        RedactedString::from("  "),
+        &RedactedString::from("  "),
         LazerSubscriptionConfig {
             channel: "fixed_rate@200ms".to_owned(),
             max_payload_age: Duration::from_secs(5),
@@ -75,7 +75,7 @@ fn rejects_empty_api_token() {
 fn rejects_invalid_channel() {
     let error = LazerSourceConfig::new(
         "wss://example.com/v1/stream".parse().expect("valid URL"),
-        RedactedString::from("secret-token"),
+        &RedactedString::from("secret-token"),
         LazerSubscriptionConfig {
             channel: "not-a-channel".to_owned(),
             max_payload_age: Duration::from_secs(5),
@@ -92,7 +92,7 @@ fn rejects_invalid_channel() {
 fn rejects_zero_max_payload_age() {
     let error = LazerSourceConfig::new(
         "wss://example.com/v1/stream".parse().expect("valid URL"),
-        RedactedString::from("secret-token"),
+        &RedactedString::from("secret-token"),
         LazerSubscriptionConfig {
             channel: "fixed_rate@200ms".to_owned(),
             max_payload_age: Duration::ZERO,

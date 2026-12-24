@@ -83,7 +83,7 @@ pub struct LazerSubscriptionConfig {
 impl LazerSourceConfig {
     pub fn new(
         ws_url: Url,
-        api_token: RedactedString,
+        api_token: &RedactedString,
         subscription: LazerSubscriptionConfig,
     ) -> LazerResult<Self> {
         if ws_url.scheme() != "wss" {

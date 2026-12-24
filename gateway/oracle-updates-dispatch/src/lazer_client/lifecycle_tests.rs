@@ -4,7 +4,6 @@
 
 use std::time::Duration;
 
-use futures::StreamExt as _;
 use pyth_lazer_protocol::api::{SubscriptionErrorResponse, SubscriptionId, WsRequest, WsResponse};
 use templar_gateway_core::OraclePayloadSource;
 use tokio::{
