@@ -104,12 +104,13 @@ fuzz_target!(|data: (i64, u64, i64, u64, u64, u64, i32, i32, i32, i32)| {
     //    The confidence terms cancel exactly (optimistic·pessimistic over
     //    pessimistic·optimistic), so this is a clean implementation-independent
     //    check. With the bounded domain both directions stay on `ratio`'s exact
-    //    path, so the only error is Decimal truncation. The worst case is an
-    //    extreme exponent gap that drives one direction to ~1e-30, which keeps
-    //    only ~28 of Decimal's significant bits (~3e-9 relative error); we
-    //    assert within 1e-6 — ~300× that worst case, yet far tighter than any
-    //    *structural* bug (a transposed operand or wrong price shifts the
-    //    product by O(1)).
+    //    path, so the only error is Decimal's fixed-point quantization. Decimal
+    //    stores 128 fractional bits (~2.9e-39 resolution), so an extreme exponent
+    //    gap combined with a confidence near the price can drive one direction
+    //    down to ~1e-34, where one representation unit is a measurable relative
+    //    error in the other direction. Bound that quantization error explicitly
+    //    (using 1e-38 as a conservative upper bound on one unit) and add the
+    //    base tolerance so the property still catches structural bugs.
     let fwd = <PricePair as Convert<BorrowAsset, CollateralAsset>>::convert(
         &price_pair,
         BorrowAssetAmount::new(1),
@@ -122,10 +123,14 @@ fuzz_target!(|data: (i64, u64, i64, u64, u64, u64, i32, i32, i32, i32)| {
     // domain should never produce but which would make the product meaningless.
     if !fwd.is_zero() && fwd != Decimal::MAX && !back.is_zero() && back != Decimal::MAX {
         let product = fwd * back;
-        let tolerance = Decimal::ONE.mul_pow10(-6).expect("1e-6 is in range");
+        let base_tolerance = Decimal::ONE.mul_pow10(-6).expect("1e-6 is in range");
+        let decimal_quantum = Decimal::ONE.mul_pow10(-38).expect("1e-38 is in range");
+        let smallest = if fwd < back { fwd } else { back };
+        let quantization_tolerance = decimal_quantum / smallest;
+        let tolerance = base_tolerance + quantization_tolerance;
         assert!(
             product.abs_diff(Decimal::ONE) <= tolerance,
-            "convert round-trip must recover unity: fwd={fwd:?} * back={back:?} = {product:?}",
+            "convert round-trip must recover unity: fwd={fwd:?} * back={back:?} = {product:?} (tolerance={tolerance:?})",
         );
     }
 
