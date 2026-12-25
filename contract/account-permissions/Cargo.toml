@@ -12,7 +12,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 base64.workspace = true
 bs58.workspace = true
-ed25519-dalek.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 near-sdk.workspace = true
@@ -21,6 +20,7 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 near-sdk = { workspace = true, features = ["unit-testing"] }
 
 [lints]

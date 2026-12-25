@@ -1,17 +1,36 @@
 //! Per-position withdrawal controls for MPC-derived implicit accounts.
 //!
-//! Positions reserve a stable MPC derivation path, bind the resulting Ed25519
-//! implicit account, and accept a write-once set of withdrawal destinations.
-//! Owners may narrow destinations but cannot rotate keys, callers, or expand
-//! authority. Every signing callback verifies the MPC signature against the
-//! bound key before submitting a NEP-413 intent.
+//! Positions reserve a stable owner-scoped MPC derivation path, bind the
+//! resulting Ed25519 implicit account, and accept a write-once set of
+//! withdrawal destinations. Owners may narrow destinations but cannot rotate
+//! keys, callers, or expand authority. Every signing callback verifies the MPC
+//! signature against the bound key before submitting a NEP-413 intent.
+//!
+//! Deployment assumptions are fixed at init and have no setters: `mpc_signer`
+//! (for example `v1.signer` on mainnet or `v1.signer-prod.testnet` on testnet),
+//! Ed25519 MPC domain `1`, and `intents_contract` (for example
+//! `intents.near`). Confirm all three for each network before deployment.
+//!
+//! Eligible withdrawal tokens are OMFT bridge token contracts ending in
+//! `.omft.near` (native-chain assets such as `btc.omft.near` and
+//! `eth-0x...omft.near`; see `docs/src/architecture.md` and the OMFT token
+//! registry in `service/funding-bridge/src/tokens.rs`). Plain NEP-141 tokens
+//! do not process the `WITHDRAW_TO:` memo convention used by `FtWithdraw`,
+//! so ownership creation and narrowing reject them.
+//!
+//! Revocation blocks future signing and callback submission, but it cannot
+//! invalidate an MPC signature already visible on chain or cancel an intent
+//! already signed. If an earlier withdrawal may still execute, wait until its
+//! deadline passes before calling `sign_withdrawal` again: a fresh nonce does
+//! not prevent an earlier signed intent from also executing. Narrowing the
+//! allowlist to empty is intentional and permanent because destinations can
+//! only be removed.
 
 #![allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 
 use std::collections::BTreeSet;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ed25519_dalek::{Signature, VerifyingKey};
 use near_sdk::{
     env, json_types::U128, near, require, serde::Serialize, store::LookupMap, AccountId, Gas,
     NearToken, PanicOnDefault, Promise, PromiseError, PublicKey,
@@ -34,11 +53,16 @@ const DERIVED_KEY_CALLBACK_METHOD: &str = "on_derived_key";
 const SIGNATURE_CALLBACK_METHOD: &str = "on_signature";
 const INTENT_STANDARD: &str = "nep413";
 const WITHDRAWAL_MEMO_PREFIX: &str = "WITHDRAW_TO:";
+const OMFT_TOKEN_SUFFIX: &str = ".omft.near";
 const SIGNATURE_DEADLINE_MS: u64 = 5 * 60 * 1_000;
 // NEP-413 off-chain message prefix tag: (1 << 31) + 413.
 const OFFCHAIN_PREFIX_TAG: u32 = 2_147_484_061;
 
 /// One externally held destination that a position permits.
+///
+/// `token` must name an OMFT bridge token contract ending in `.omft.near`,
+/// because the withdrawal intent routes the real address through the
+/// `WITHDRAW_TO:` memo that OMFT tokens process.
 #[near(serializers = [borsh, json])]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WithdrawalDestination {
@@ -207,10 +231,13 @@ impl AccountPermissions {
     /// Reserves a stable owner-scoped position path and asks the fixed MPC contract for its key.
     ///
     /// The predecessor must authorize the exact owner, position id, derivation
-    /// path, policy key, caller, and destination routes. Duplicate pending claims
-    /// fail here, not during the callback. The position stays pending until the
-    /// callback verifies the derived key, and the owner may retry transient
-    /// derivation failures.
+    /// path, policy key, caller, and destination routes. Duplicate owner/position
+    /// ids fail here. Pending proposals do not reserve the implicit account:
+    /// reservation happens in `on_derived_key` only after the fixed MPC signer
+    /// returns the matching key, so an unverified or failed claim cannot block
+    /// another owner's key. The position stays pending until the callback
+    /// verifies the derived key, and the owner may retry transient derivation
+    /// failures.
     #[payable]
     pub fn create_position(
         &mut self,
@@ -245,25 +272,25 @@ impl AccountPermissions {
             !self.positions.contains_key(&key),
             "position already exists"
         );
-        require!(
-            !self.account_positions.contains_key(&implicit_account_id),
-            "implicit account already has a position"
-        );
         let pending = PendingPosition {
             owner_id: key.owner_id.clone(),
             authorized_caller,
-            implicit_account_id: implicit_account_id.clone(),
+            implicit_account_id,
             mpc_public_key,
             allowed_destinations: allowed,
             deposit: env::attached_deposit(),
         };
-        self.account_positions
-            .insert(implicit_account_id, key.clone());
         self.positions
             .insert(key.clone(), PositionState::Pending(pending));
         self.request_derived_key(&key)
     }
 
+    /// Confirms a pending position against the fixed MPC signer's returned key.
+    ///
+    /// The implicit account reservation happens only here, after the returned
+    /// key matches the stored policy key. A mismatch or an already-reserved
+    /// implicit account removes the pending entry and refunds the full deposit;
+    /// successful activation refunds any deposit above the storage charge.
     #[private]
     pub fn on_derived_key(
         &mut self,
@@ -287,19 +314,36 @@ impl AccountPermissions {
             env::panic_str("MPC key derivation failed");
         };
         if derived_key != pending.mpc_public_key {
-            if self.account_positions.get(&pending.implicit_account_id) == Some(&key) {
-                self.account_positions.remove(&pending.implicit_account_id);
-            }
             self.positions.remove(&key);
             Promise::new(pending.owner_id)
                 .transfer(pending.deposit)
                 .detach();
             return false;
         }
-        require!(
-            self.account_positions.get(&pending.implicit_account_id) == Some(&key),
-            "implicit account is not reserved for this position"
-        );
+        let reserved = self
+            .account_positions
+            .get(&pending.implicit_account_id)
+            .cloned();
+        if let Some(existing) = reserved {
+            if existing != key {
+                self.positions.remove(&key);
+                Promise::new(pending.owner_id)
+                    .transfer(pending.deposit)
+                    .detach();
+                return false;
+            }
+        } else {
+            self.account_positions
+                .insert(pending.implicit_account_id.clone(), key.clone());
+        }
+        let excess = pending
+            .deposit
+            .saturating_sub(storage_charge(&pending.allowed_destinations));
+        if excess > NearToken::from_yoctonear(0) {
+            Promise::new(pending.owner_id.clone())
+                .transfer(excess)
+                .detach();
+        }
         self.positions.insert(
             key,
             PositionState::Active(PositionPermission {
@@ -315,6 +359,10 @@ impl AccountPermissions {
     }
 
     /// Reissues key derivation for a pending position with its stored policy key.
+    ///
+    /// Only the position owner may retry. Pending claims reserve no implicit
+    /// account, so `on_derived_key` still performs the matching-key check and
+    /// reservation before activation.
     pub fn retry_derivation(&mut self, owner_id: AccountId, position_id: u64) -> Promise {
         let key = PositionKey {
             owner_id,
@@ -331,10 +379,6 @@ impl AccountPermissions {
         require!(
             env::predecessor_account_id() == pending.owner_id,
             "only the position owner may retry derivation"
-        );
-        require!(
-            self.account_positions.get(&pending.implicit_account_id) == Some(&key),
-            "implicit account is not reserved for this position"
         );
         self.request_derived_key(&key)
     }
@@ -371,6 +415,10 @@ impl AccountPermissions {
     }
 
     /// Owners may only remove destinations. Any attempt to expand the set fails closed.
+    ///
+    /// Removing every destination is intentional and permanent: an empty
+    /// allowlist disables withdrawals for this position because routes cannot
+    /// be added back.
     pub fn update_position_permissions(
         &mut self,
         owner_id: AccountId,
@@ -438,6 +486,11 @@ impl AccountPermissions {
     }
 
     /// Requests one MPC signature for a withdrawal to a pre-authorized destination.
+    ///
+    /// Revoking a destination blocks future signing and callback submission but
+    /// does not invalidate an MPC signature already visible on chain. After a
+    /// failed or unconfirmed withdrawal, wait until the earlier signed intent's
+    /// deadline passes before retrying so two intents cannot both execute.
     pub fn sign_withdrawal(
         &mut self,
         owner_id: AccountId,
@@ -549,13 +602,11 @@ impl AccountPermissions {
             Ok(value) => value,
             Err(_) => env::panic_str("MPC returned a malformed Ed25519 signature"),
         };
-        let signature = Signature::from_bytes(&signature);
         let key_bytes = ed25519_key_bytes(&permission.mpc_public_key);
-        let verifying_key = VerifyingKey::from_bytes(&key_bytes)
-            .unwrap_or_else(|_| env::panic_str("stored MPC public key is invalid"));
-        verifying_key
-            .verify_strict(&hash, &signature)
-            .unwrap_or_else(|_| env::panic_str("MPC signature verification failed"));
+        require!(
+            env::ed25519_verify(&signature, hash, &key_bytes),
+            "MPC signature verification failed"
+        );
 
         SignedIntentPayload {
             payload: IntentPayload {
@@ -565,10 +616,7 @@ impl AccountPermissions {
                 callback_url: None,
             },
             public_key: format!("ed25519:{}", bs58::encode(&key_bytes).into_string()),
-            signature: format!(
-                "ed25519:{}",
-                bs58::encode(signature.to_bytes()).into_string()
-            ),
+            signature: format!("ed25519:{}", bs58::encode(signature).into_string()),
             standard: INTENT_STANDARD.to_string(),
         }
     }
@@ -689,6 +737,10 @@ fn collect_destinations(
 }
 
 fn validate_destination(destination: &WithdrawalDestination) {
+    require!(
+        destination.token.as_str().ends_with(OMFT_TOKEN_SUFFIX),
+        "withdrawal token must be an OMFT token contract ending in .omft.near"
+    );
     require!(
         !destination.address.is_empty() && destination.address.len() <= MAX_ADDRESS_LEN,
         "invalid withdrawal address"

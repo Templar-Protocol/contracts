@@ -21,7 +21,8 @@ const OWNER_ID: &str = "owner.near";
 const OTHER_OWNER_ID: &str = "other-owner.near";
 const ATTACKER_ID: &str = "attacker.near";
 const CUSTODIAN_ID: &str = "custodian.near";
-const TOKEN_ID: &str = "usdc.near";
+const TOKEN_ID: &str = "eth-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48.omft.near";
+const UNSUPPORTED_TOKEN_ID: &str = "usdc.near";
 const AUTHORIZED_ADDRESS: &str = "0x1111111111111111111111111111111111111111";
 const UNAUTHORIZED_ADDRESS: &str = "0x2222222222222222222222222222222222222222";
 const BLOCK_MS: u64 = 1_700_000_000_000;
@@ -54,11 +55,28 @@ fn context_with_gas(predecessor: &str, block_ms: u64, deposit: NearToken, gas: G
         .build());
 }
 
-fn destination(address: &str) -> WithdrawalDestination {
+fn destination_with_token(token: &str, address: &str) -> WithdrawalDestination {
     WithdrawalDestination {
-        token: account(TOKEN_ID),
+        token: account(token),
         address: address.to_string(),
     }
+}
+
+fn destination(address: &str) -> WithdrawalDestination {
+    destination_with_token(TOKEN_ID, address)
+}
+
+fn storage_charge_for(destinations: &[WithdrawalDestination]) -> NearToken {
+    let bytes = destinations.iter().fold(1_024usize, |total, destination| {
+        total.saturating_add(
+            64usize
+                .saturating_add(destination.token.as_str().len())
+                .saturating_add(destination.address.len()),
+        )
+    });
+    near_sdk::env::storage_byte_cost()
+        .checked_mul(bytes as u128)
+        .unwrap()
 }
 
 fn path_for(owner: &str, position_id: u64) -> String {
@@ -219,6 +237,80 @@ fn malformed_token_is_rejected_at_deserialization() {
 }
 
 #[test]
+fn only_omft_token_contracts_are_eligible() {
+    let signing_key = signing_key_for(OWNER_ID, 0);
+    let public_key = public_key_for(&signing_key);
+    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
+    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
+    for token in [UNSUPPORTED_TOKEN_ID, "omft.near"] {
+        let error = catch_unwind(AssertUnwindSafe(|| {
+            let _ = contract.create_position(
+                account(OWNER_ID),
+                0,
+                path_for(OWNER_ID, 0),
+                public_key.clone(),
+                account(CUSTODIAN_ID),
+                vec![destination_with_token(token, AUTHORIZED_ADDRESS)],
+            );
+        }))
+        .expect_err("creation must reject tokens outside the OMFT allowlist");
+        assert!(panic_message(error.as_ref()).contains("OMFT token contract"));
+        assert_eq!(contract.get_position(account(OWNER_ID), 0), None);
+    }
+
+    let mut fixture = fixture();
+    let original = fixture
+        .contract
+        .get_position(account(OWNER_ID), fixture.position_id)
+        .unwrap();
+    context(OWNER_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    let error = catch_unwind(AssertUnwindSafe(|| {
+        let _ = fixture.contract.update_position_permissions(
+            account(OWNER_ID),
+            fixture.position_id,
+            vec![destination_with_token(
+                UNSUPPORTED_TOKEN_ID,
+                UNAUTHORIZED_ADDRESS,
+            )],
+        );
+    }))
+    .expect_err("narrowing must reject unsupported tokens");
+    assert!(panic_message(error.as_ref()).contains("OMFT token contract"));
+    assert_eq!(
+        fixture
+            .contract
+            .get_position(account(OWNER_ID), fixture.position_id)
+            .unwrap(),
+        original
+    );
+}
+
+#[test]
+fn successful_activation_refunds_deposit_excess() {
+    let signing_key = signing_key_for(OWNER_ID, 0);
+    let public_key = public_key_for(&signing_key);
+    let destinations = vec![destination(AUTHORIZED_ADDRESS)];
+    context(OWNER_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    let required = storage_charge_for(&destinations);
+    let excess = NearToken::from_yoctonear(12_345);
+    let deposit = NearToken::from_yoctonear(required.as_yoctonear() + excess.as_yoctonear());
+    context(OWNER_ID, BLOCK_MS, deposit);
+    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
+    create_position(
+        &mut contract,
+        OWNER_ID,
+        0,
+        public_key.clone(),
+        CUSTODIAN_ID,
+        destinations,
+    );
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    assert!(contract.on_derived_key(account(OWNER_ID), 0, Ok(public_key)));
+    assert!(contract.get_position(account(OWNER_ID), 0).is_some());
+    assert!(has_refund_receipt(OWNER_ID, excess));
+}
+
+#[test]
 fn position_creation_requests_path_bound_derivation_and_callback() {
     let signing_key = signing_key_for(OWNER_ID, 0);
     let public_key = public_key_for(&signing_key);
@@ -268,7 +360,7 @@ fn position_creation_requests_path_bound_derivation_and_callback() {
 }
 
 #[test]
-fn pre_funded_first_claim_is_rejected_and_reservation_rolls_back() {
+fn pre_funded_first_claim_is_rejected_without_blocking_owner() {
     let victim_key = signing_key_for(OWNER_ID, 0);
     let victim_public = public_key_for(&victim_key);
     let attacker_key = signing_key_for(ATTACKER_ID, 0);
@@ -330,7 +422,52 @@ fn pre_funded_first_claim_is_rejected_and_reservation_rolls_back() {
 }
 
 #[test]
-fn duplicate_pending_claims_are_rejected_immediately() {
+fn unverified_claim_does_not_block_owner_when_derivation_fails() {
+    let victim_key = signing_key_for(OWNER_ID, 0);
+    let victim_public = public_key_for(&victim_key);
+    let attacker_public = public_key_for(&signing_key_for(ATTACKER_ID, 0));
+    context(ATTACKER_ID, BLOCK_MS, NearToken::from_near(1));
+    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
+    create_position(
+        &mut contract,
+        ATTACKER_ID,
+        0,
+        victim_public.clone(),
+        CUSTODIAN_ID,
+        vec![destination(AUTHORIZED_ADDRESS)],
+    );
+
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    let derivation_failure = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.on_derived_key(account(ATTACKER_ID), 0, Err(PromiseError::Failed));
+    }))
+    .expect_err("a failed derivation leaves the attacker pending");
+    assert!(panic_message(derivation_failure.as_ref()).contains("MPC key derivation failed"));
+
+    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
+    create_position(
+        &mut contract,
+        OWNER_ID,
+        0,
+        victim_public.clone(),
+        CUSTODIAN_ID,
+        vec![destination(AUTHORIZED_ADDRESS)],
+    );
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    assert!(contract.on_derived_key(account(OWNER_ID), 0, Ok(victim_public.clone())));
+    assert!(contract.get_position(account(OWNER_ID), 0).is_some());
+
+    context(ATTACKER_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    let _ = contract.retry_derivation(account(ATTACKER_ID), 0);
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    assert!(!contract.on_derived_key(account(ATTACKER_ID), 0, Ok(attacker_public)));
+    assert_eq!(contract.get_position(account(ATTACKER_ID), 0), None);
+    assert!(has_refund_receipt(ATTACKER_ID, NearToken::from_near(1)));
+    assert!(contract.get_position(account(OWNER_ID), 0).is_some());
+}
+
+#[test]
+fn duplicate_pending_claims_do_not_reserve_until_confirmation() {
     let signing_key = signing_key_for(OWNER_ID, 0);
     let public_key = public_key_for(&signing_key);
     context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
@@ -344,33 +481,38 @@ fn duplicate_pending_claims_are_rejected_immediately() {
         vec![destination(AUTHORIZED_ADDRESS)],
     );
 
-    let duplicate_account = catch_unwind(AssertUnwindSafe(|| {
-        let _ = contract.create_position(
-            account(OWNER_ID),
-            1,
-            path_for(OWNER_ID, 1),
-            public_key,
-            account(CUSTODIAN_ID),
-            vec![destination(UNAUTHORIZED_ADDRESS)],
-        );
-    }))
-    .expect_err("a second pending claim on the implicit account must fail immediately");
-    assert!(panic_message(duplicate_account.as_ref())
-        .contains("implicit account already has a position"));
-    assert_eq!(contract.get_position(account(OWNER_ID), 1), None);
+    context(OTHER_OWNER_ID, BLOCK_MS, NearToken::from_near(1));
+    create_position(
+        &mut contract,
+        OTHER_OWNER_ID,
+        0,
+        public_key.clone(),
+        CUSTODIAN_ID,
+        vec![destination(UNAUTHORIZED_ADDRESS)],
+    );
+    assert_eq!(contract.get_position(account(OTHER_OWNER_ID), 0), None);
 
+    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
     let duplicate_position = catch_unwind(AssertUnwindSafe(|| {
         let _ = contract.create_position(
             account(OWNER_ID),
             0,
             path_for(OWNER_ID, 0),
-            public_key_for(&signing_key),
+            public_key.clone(),
             account(CUSTODIAN_ID),
             vec![destination(AUTHORIZED_ADDRESS)],
         );
     }))
     .expect_err("a duplicate owner position id must fail immediately");
     assert!(panic_message(duplicate_position.as_ref()).contains("position already exists"));
+
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    assert!(contract.on_derived_key(account(OWNER_ID), 0, Ok(public_key.clone())));
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    assert!(!contract.on_derived_key(account(OTHER_OWNER_ID), 0, Ok(public_key)));
+    assert_eq!(contract.get_position(account(OTHER_OWNER_ID), 0), None);
+    assert!(has_refund_receipt(OTHER_OWNER_ID, NearToken::from_near(1)));
+    assert!(contract.get_position(account(OWNER_ID), 0).is_some());
 }
 
 #[test]
@@ -466,20 +608,6 @@ fn failed_derivation_is_retryable_by_owner_only() {
     .expect_err("a failed derivation promise leaves the position pending");
     assert!(panic_message(derivation_failure.as_ref()).contains("MPC key derivation failed"));
     assert_eq!(contract.get_position(account(OWNER_ID), 0), None);
-
-    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
-    let duplicate = catch_unwind(AssertUnwindSafe(|| {
-        let _ = contract.create_position(
-            account(OWNER_ID),
-            1,
-            path_for(OWNER_ID, 1),
-            public_key.clone(),
-            account(CUSTODIAN_ID),
-            vec![destination(UNAUTHORIZED_ADDRESS)],
-        );
-    }))
-    .expect_err("the pending reservation must still hold the implicit account");
-    assert!(panic_message(duplicate.as_ref()).contains("implicit account already has a position"));
 
     context(CUSTODIAN_ID, BLOCK_MS, NearToken::from_yoctonear(0));
     let unauthorized_retry = catch_unwind(AssertUnwindSafe(|| {
