@@ -1,14 +1,12 @@
 //! Fuzz the real `Convert` implementations on `PricePair` (`common/src/price.rs`)
-//! with a **round-trip / reciprocal** oracle (P1: real code, independent
+//! with an **input-derived exact-arithmetic** oracle (P1: real code, independent
 //! oracle).
 //!
-//! Scope is deliberately complementary to `fuzz_price`: that target covers
-//! `valuation`/`ratio` monotonicity and the ENG-343 extreme-exponent boundary;
-//! this one drives both `convert` directions and asserts the *metamorphic*
-//! property that converting a unit of value one way and back must recover that
-//! unit — a property that holds independently of the conversion formula, so it
-//! catches a transposed numerator/denominator, a swapped price, or a dropped
-//! scaling that the per-direction monotonicity checks cannot see.
+//! Scope complements `fuzz_price`: that target covers `valuation`/`ratio`
+//! monotonicity and the ENG-343 extreme-exponent boundary; this one drives both
+//! `convert` directions and compares each result with a BigUint fixed-point
+//! quotient. The check catches a transposed numerator/denominator, a swapped
+//! price, dropped scaling, and a result collapsed to one representation unit.
 //!
 //! Inputs are Pyth-shaped and kept in a realistic range (P2, targeted +
 //! documented): prices in `[1e5, ~1e9]`, decimals in `[0, 18]`, and exponents
@@ -16,8 +14,8 @@
 //! axis is exercised — but bounded together with decimals to stay clear of the
 //! extreme-gap region that trips the intentional U512 overflow / ENG-343 div0
 //! (owned by `fuzz_price`). The combined gap stays within `mul_pow10`'s exact
-//! range, so `ratio` takes its exact path and the round-trip identity holds to
-//! Decimal precision.
+//! range, so `ratio` takes its exact path and one integer floor matches the
+//! production quantization.
 
 #![no_main]
 #![cfg(not(target_arch = "wasm32"))]
@@ -34,11 +32,12 @@ use templar_common::{
     price::{Appraise, Convert, PricePair},
     Decimal,
 };
+use templar_fuzz::price_calculations::{quantized_ratio, QUANTUM};
 
 // MUTATION-CHECK (P5): in `Convert<CollateralAsset, BorrowAsset>::convert`
 // (price.rs:111), swap the `ratio` operands (`valuation(1 borrow).ratio(
-// valuation(amount))`). The forward/back product then diverges from 1 and the
-// round-trip assertion below must fire. (Alternatively: delete the
+// valuation(amount))`). At least one conversion then disagrees with the exact
+// quotient and must fire. (Alternatively: delete the
 // `if rhs.coefficient.is_zero() { return None; }` guard in `Valuation::ratio`
 // to break the zero-valuation assertion.)
 
@@ -98,18 +97,14 @@ fuzz_target!(|data: (i64, u64, i64, u64, u64, u64, i32, i32, i32, i32)| {
         "ratio by a zero-amount valuation must be None (div0 guard)",
     );
 
-    // 2. Round-trip / reciprocal identity (the precision oracle). Converting one
-    //    unit of borrow value into collateral units and one unit of collateral
-    //    value into borrow units are reciprocals: their product must equal 1.
-    //    The confidence terms cancel exactly (optimistic·pessimistic over
-    //    pessimistic·optimistic), so this is a clean implementation-independent
-    //    check. With the bounded domain both directions stay on `ratio`'s exact
-    //    path, so the only error is Decimal truncation. The worst case is an
-    //    extreme exponent gap that drives one direction to ~1e-30, which keeps
-    //    only ~28 of Decimal's significant bits (~3e-9 relative error); we
-    //    assert within 1e-6 — ~300× that worst case, yet far tighter than any
-    //    *structural* bug (a transposed operand or wrong price shifts the
-    //    product by O(1)).
+    // 2. Exact reciprocal ratios from the fuzz inputs. The bounded exponents and
+    //    coefficients keep `ratio` on its integer-floor path, so BigUint can derive
+    //    each expected Decimal representation without consulting `fwd` or `back`.
+    //    One 2^-128 quantum permits normal fixed-point rounding, but cannot absorb
+    //    a conversion collapsed to one unit or a changed exponent. The boundary
+    //    regression independently reproduces nonzero intermediate remainders for
+    //    both the -26 scale and division, including a carry case where rounding
+    //    the intermediate value up one unit changes the final quotient.
     let fwd = <PricePair as Convert<BorrowAsset, CollateralAsset>>::convert(
         &price_pair,
         BorrowAssetAmount::new(1),
@@ -118,16 +113,17 @@ fuzz_target!(|data: (i64, u64, i64, u64, u64, u64, i32, i32, i32, i32)| {
         &price_pair,
         CollateralAssetAmount::new(1),
     );
-    // Guard against a saturated ratio (Decimal::MAX / zero), which the bounded
-    // domain should never produce but which would make the product meaningless.
-    if !fwd.is_zero() && fwd != Decimal::MAX && !back.is_zero() && back != Decimal::MAX {
-        let product = fwd * back;
-        let tolerance = Decimal::ONE.mul_pow10(-6).expect("1e-6 is in range");
-        assert!(
-            product.abs_diff(Decimal::ONE) <= tolerance,
-            "convert round-trip must recover unity: fwd={fwd:?} * back={back:?} = {product:?}",
-        );
-    }
+    let exponent_gap = (b_expo - b_dec) - (c_expo - c_dec);
+    let expected_fwd = quantized_ratio(b_price + b_conf_b, exponent_gap, c_price - c_conf_b);
+    let expected_back = quantized_ratio(c_price - c_conf_b, -exponent_gap, b_price + b_conf_b);
+    assert!(
+        fwd.abs_diff(expected_fwd) <= QUANTUM,
+        "forward conversion differs from the input-derived quotient: fwd={fwd:?}, expected={expected_fwd:?}",
+    );
+    assert!(
+        back.abs_diff(expected_back) <= QUANTUM,
+        "reverse conversion differs from the input-derived quotient: back={back:?}, expected={expected_back:?}",
+    );
 
     // 3. Monotonicity: a larger amount yields a larger-or-equal valuation.
     if u128::from(coll_amt) > 0 {
