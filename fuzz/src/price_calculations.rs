@@ -104,6 +104,30 @@ mod tests {
     }
 
     #[test]
+    fn negative_power10_intermediate_rounding_boundary_matches_raw_limbs() {
+        let numerator = BigUint::from(1_u8) << FRACTIONAL_BITS;
+        let scale = BigUint::from(10_u8).pow(26_u32);
+        let intermediate = &numerator / &scale;
+        let direct = &numerator / (&scale * 100_000_u64);
+        let nested = &intermediate / 100_000_u64;
+
+        // These two remainders exercise the actual mul_pow10 and Div rounding steps.
+        assert_ne!(numerator % scale, BigUint::default());
+        assert_ne!(&intermediate % 100_000_u64, BigUint::default());
+        assert_eq!(nested, direct, "nested integer floors compose");
+        assert_eq!(
+            intermediate.to_u64_digits(),
+            vec![0x0000_0318_4818_95d9],
+            "independently calculated result of floor(2^128 / 10^26)"
+        );
+        assert_eq!(
+            quantized_ratio(1, -26, 100_000).as_repr(),
+            [0x0000_0000_0207_3acc, 0, 0, 0, 0, 0, 0, 0,],
+            "independently calculated final quotient for the real extreme pair"
+        );
+    }
+
+    #[test]
     fn maximum_shift_with_a_nonzero_remainder_matches_independent_raw_limbs() {
         let collateral = pyth::Price {
             price: I64(1_000_099_999),

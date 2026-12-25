@@ -101,7 +101,9 @@ fuzz_target!(|data: (i64, u64, i64, u64, u64, u64, i32, i32, i32, i32)| {
     //    coefficients keep `ratio` on its integer-floor path, so BigUint can derive
     //    each expected Decimal representation without consulting `fwd` or `back`.
     //    One 2^-128 quantum permits normal fixed-point rounding, but cannot absorb
-    //    a conversion collapsed to one unit or a changed exponent.
+    //    a conversion collapsed to one unit or a changed exponent. The boundary
+    //    regression independently reproduces nonzero intermediate remainders for
+    //    both the -26 scale and division, rather than assuming away that rounding.
     let fwd = <PricePair as Convert<BorrowAsset, CollateralAsset>>::convert(
         &price_pair,
         BorrowAssetAmount::new(1),
