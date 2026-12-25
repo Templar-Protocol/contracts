@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "common",
     "gateway/*",
+    "contract/account-permissions",
     "contract/artifacts",
     "contract/market",
     "contract/patch-state",
