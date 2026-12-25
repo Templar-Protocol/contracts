@@ -878,7 +878,9 @@ mod proxy_plan_storage {
                 let decimals = match account_id {
                     COLLATERAL_ASSET => 24,
                     BORROW_ASSET => 6,
-                    other => panic!("unexpected ft_metadata account: {other}"),
+                    _ => panic!(
+                        "unexpected ft_metadata target outside the borrow/collateral fixture"
+                    ),
                 };
                 json!({
                     "spec": "ft-1.0.0",
@@ -897,14 +899,14 @@ mod proxy_plan_storage {
             "storage_balance_bounds" => {
                 assert!(
                     matches!(account_id, BORROW_ASSET | COLLATERAL_ASSET),
-                    "unexpected storage_balance_bounds account: {account_id}"
+                    "storage_balance_bounds target outside the borrow/collateral fixture"
                 );
                 json!({ "min": STORAGE_MIN, "max": null })
             }
             "storage_balance_of" => {
                 assert!(
                     matches!(account_id, BORROW_ASSET | COLLATERAL_ASSET),
-                    "unexpected storage_balance_of account: {account_id}"
+                    "storage_balance_of target outside the borrow/collateral fixture"
                 );
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(args_base64.unwrap())
@@ -913,7 +915,7 @@ mod proxy_plan_storage {
                 assert_eq!(args["account_id"], MARKET_ID);
                 Value::Null
             }
-            other => panic!("unexpected view method `{other}` on `{account_id}`"),
+            other => panic!("unexpected view method `{other}` outside the test allowlist"),
         }
     }
 
