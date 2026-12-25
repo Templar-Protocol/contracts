@@ -149,6 +149,12 @@ build-blend-adapter:
 	@just -f "{{justfile_directory()}}/justfile" _optimize-wasm templar-soroban-blend-adapter "{{wasm_dir}}/templar_soroban_blend_adapter.wasm"
 	@echo "✓ Built: {{blend_adapter_wasm}}"
 
+# Replay the funded Blend USDC position offline with the optimized adapter.
+test-blend-adapter-mainnet: build-blend-adapter
+	@RUSTUP_TOOLCHAIN="{{soroban_rust_toolchain}}" cargo test --locked \
+		--manifest-path "{{justfile_directory()}}/blend-adapter/tests/mainnet/Cargo.toml" \
+		--target-dir "{{root}}/target"
+
 # Build and optimize the custodial adapter WASM.
 build-custodial-adapter:
 	@echo "Building custodial adapter WASM..."
@@ -1477,6 +1483,7 @@ help:
 	@echo "BUILD:"
 	@echo "  just build                    Build vault WASM"
 	@echo "  just build-blend-adapter      Build Blend adapter WASM"
+	@echo "  just test-blend-adapter-mainnet  Check Blend valuation offline"
 	@echo "  just build-custodial-adapter  Build custodial adapter WASM"
 	@echo "  just verify-custodial-adapter-release-abi  Verify optimized custodial adapter ABI"
 	@echo "  just build-curator-proxy      Build curator proxy WASM"
