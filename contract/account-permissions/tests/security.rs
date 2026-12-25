@@ -19,12 +19,15 @@ use templar_account_permissions_contract::{
 const CONTRACT_ID: &str = "permissions.near";
 const OWNER_ID: &str = "owner.near";
 const OTHER_OWNER_ID: &str = "other-owner.near";
+const ATTACKER_ID: &str = "attacker.near";
 const CUSTODIAN_ID: &str = "custodian.near";
 const TOKEN_ID: &str = "usdc.near";
 const AUTHORIZED_ADDRESS: &str = "0x1111111111111111111111111111111111111111";
 const UNAUTHORIZED_ADDRESS: &str = "0x2222222222222222222222222222222222222222";
 const BLOCK_MS: u64 = 1_700_000_000_000;
 const DEADLINE: &str = "2023-11-14T22:18:20.000Z";
+const SIGNATURE_CALLBACK_GAS_TGAS: u64 = 80;
+const INTENTS_EXECUTE_GAS_TGAS: u64 = 40;
 
 fn account(id: &str) -> AccountId {
     id.parse().unwrap()
@@ -45,6 +48,12 @@ fn context(predecessor: &str, block_ms: u64, deposit: NearToken) {
     testing_env!(builder(predecessor, block_ms, deposit).build());
 }
 
+fn context_with_gas(predecessor: &str, block_ms: u64, deposit: NearToken, gas: Gas) {
+    testing_env!(builder(predecessor, block_ms, deposit)
+        .prepaid_gas(gas)
+        .build());
+}
+
 fn destination(address: &str) -> WithdrawalDestination {
     WithdrawalDestination {
         token: account(TOKEN_ID),
@@ -52,11 +61,15 @@ fn destination(address: &str) -> WithdrawalDestination {
     }
 }
 
-fn signing_key_for(position_id: u64) -> SigningKey {
+fn path_for(owner: &str, position_id: u64) -> String {
+    format!("account-permissions/{owner}/{position_id}")
+}
+
+fn signing_key_for(owner: &str, position_id: u64) -> SigningKey {
     let mut hasher = Sha256::new();
     hasher.update(CONTRACT_ID.as_bytes());
     hasher.update(b",");
-    hasher.update(format!("account-permissions/{position_id}").as_bytes());
+    hasher.update(path_for(owner, position_id).as_bytes());
     hasher.update(1_u64.to_le_bytes());
     SigningKey::from_bytes(&hasher.finalize().into())
 }
@@ -69,6 +82,24 @@ fn public_key_for(signing_key: &SigningKey) -> PublicKey {
     .unwrap()
 }
 
+fn create_position(
+    contract: &mut AccountPermissions,
+    owner: &str,
+    position_id: u64,
+    mpc_public_key: PublicKey,
+    authorized_caller: &str,
+    allowed_destinations: Vec<WithdrawalDestination>,
+) {
+    let _ = contract.create_position(
+        account(owner),
+        position_id,
+        path_for(owner, position_id),
+        mpc_public_key,
+        account(authorized_caller),
+        allowed_destinations,
+    );
+}
+
 struct Fixture {
     contract: AccountPermissions,
     position_id: u64,
@@ -76,33 +107,31 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let signing_key = signing_key_for(0);
+    let signing_key = signing_key_for(OWNER_ID, 0);
     let public_key = public_key_for(&signing_key);
     context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
     let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
-    let _ = contract.create_position(
+    create_position(
+        &mut contract,
+        OWNER_ID,
+        0,
         public_key.clone(),
-        account(CUSTODIAN_ID),
+        CUSTODIAN_ID,
         vec![
             destination(AUTHORIZED_ADDRESS),
             destination(UNAUTHORIZED_ADDRESS),
         ],
     );
-    let position_id = contract.next_position_id() - 1;
     context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
-    assert_eq!(
-        contract.on_derived_key(position_id, Ok(public_key)),
-        position_id
-    );
+    assert!(contract.on_derived_key(account(OWNER_ID), 0, Ok(public_key)));
     Fixture {
         contract,
-        position_id,
+        position_id: 0,
         signing_key,
     }
 }
 
-#[allow(clippy::needless_pass_by_value)]
-fn panic_message(error: Box<dyn std::any::Any + Send>) -> String {
+fn panic_message(error: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = error.downcast_ref::<String>() {
         message.clone()
     } else if let Some(message) = error.downcast_ref::<&str>() {
@@ -133,6 +162,18 @@ fn function_call(receipt: &Receipt) -> (&AccountId, &[u8], &[u8], NearToken, Gas
     )
 }
 
+fn has_refund_receipt(receiver: &str, amount: NearToken) -> bool {
+    get_created_receipts().iter().any(|receipt| {
+        receipt.receiver_id == account(receiver)
+            && receipt.actions.iter().any(|action| {
+                matches!(
+                    action,
+                    MockAction::Transfer { deposit, .. } if *deposit == amount
+                )
+            })
+    })
+}
+
 fn digest_parts(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(domain);
@@ -143,8 +184,18 @@ fn digest_parts(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn nonce_for(position_id: u64, address: &str, amount: u128, sequence: u64) -> [u8; 32] {
-    let implicit = hex::encode(signing_key_for(position_id).verifying_key().to_bytes());
+fn nonce_for(
+    owner: &str,
+    position_id: u64,
+    address: &str,
+    amount: u128,
+    sequence: u64,
+) -> [u8; 32] {
+    let implicit = hex::encode(
+        signing_key_for(owner, position_id)
+            .verifying_key()
+            .to_bytes(),
+    );
     digest_parts(
         b"account-permissions/nonce",
         &[
@@ -169,13 +220,16 @@ fn malformed_token_is_rejected_at_deserialization() {
 
 #[test]
 fn position_creation_requests_path_bound_derivation_and_callback() {
-    let signing_key = signing_key_for(0);
+    let signing_key = signing_key_for(OWNER_ID, 0);
     let public_key = public_key_for(&signing_key);
     context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
     let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
-    let _ = contract.create_position(
+    create_position(
+        &mut contract,
+        OWNER_ID,
+        0,
         public_key,
-        account(CUSTODIAN_ID),
+        CUSTODIAN_ID,
         vec![destination(AUTHORIZED_ADDRESS)],
     );
 
@@ -192,7 +246,7 @@ fn position_creation_requests_path_bound_derivation_and_callback() {
     assert_eq!(
         near_sdk::serde_json::from_slice::<near_sdk::serde_json::Value>(args).unwrap(),
         near_sdk::serde_json::json!({
-            "path": "account-permissions/0",
+            "path": path_for(OWNER_ID, 0),
             "predecessor": CONTRACT_ID,
             "domain_id": 1,
         })
@@ -205,39 +259,363 @@ fn position_creation_requests_path_bound_derivation_and_callback() {
     assert_eq!(gas, Gas::from_tgas(20));
     assert_eq!(
         near_sdk::serde_json::from_slice::<near_sdk::serde_json::Value>(args).unwrap(),
-        near_sdk::serde_json::json!({ "position_id": 0 })
+        near_sdk::serde_json::json!({
+            "owner_id": OWNER_ID,
+            "position_id": 0,
+        })
     );
+    assert_eq!(contract.get_position(account(OWNER_ID), 0), None);
+}
+
+#[test]
+fn pre_funded_first_claim_is_rejected_and_reservation_rolls_back() {
+    let victim_key = signing_key_for(OWNER_ID, 0);
+    let victim_public = public_key_for(&victim_key);
+    let attacker_key = signing_key_for(ATTACKER_ID, 0);
+    let attacker_public = public_key_for(&attacker_key);
+    context(ATTACKER_ID, BLOCK_MS, NearToken::from_near(1));
+    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
+
+    let spoofed_owner = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.create_position(
+            account(OWNER_ID),
+            0,
+            path_for(OWNER_ID, 0),
+            victim_public.clone(),
+            account(CUSTODIAN_ID),
+            vec![destination(AUTHORIZED_ADDRESS)],
+        );
+    }))
+    .expect_err("an attacker cannot authorize creation as another owner");
+    assert!(panic_message(spoofed_owner.as_ref()).contains("only the intended position owner"));
+
+    let spoofed_path = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.create_position(
+            account(ATTACKER_ID),
+            0,
+            path_for(OWNER_ID, 0),
+            victim_public.clone(),
+            account(CUSTODIAN_ID),
+            vec![destination(AUTHORIZED_ADDRESS)],
+        );
+    }))
+    .expect_err("an attacker cannot authorize another owner's path");
+    assert!(panic_message(spoofed_path.as_ref()).contains("derivation path does not match"));
+
+    create_position(
+        &mut contract,
+        ATTACKER_ID,
+        0,
+        victim_public.clone(),
+        CUSTODIAN_ID,
+        vec![destination(AUTHORIZED_ADDRESS)],
+    );
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    assert!(!contract.on_derived_key(account(ATTACKER_ID), 0, Ok(attacker_public)));
+    assert_eq!(contract.get_position(account(ATTACKER_ID), 0), None);
+    assert!(has_refund_receipt(ATTACKER_ID, NearToken::from_near(1)));
+
+    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
+    create_position(
+        &mut contract,
+        OWNER_ID,
+        0,
+        victim_public.clone(),
+        CUSTODIAN_ID,
+        vec![destination(AUTHORIZED_ADDRESS)],
+    );
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    assert!(contract.on_derived_key(account(OWNER_ID), 0, Ok(victim_public)));
+    assert!(contract.get_position(account(OWNER_ID), 0).is_some());
+}
+
+#[test]
+fn duplicate_pending_claims_are_rejected_immediately() {
+    let signing_key = signing_key_for(OWNER_ID, 0);
+    let public_key = public_key_for(&signing_key);
+    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
+    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
+    create_position(
+        &mut contract,
+        OWNER_ID,
+        0,
+        public_key.clone(),
+        CUSTODIAN_ID,
+        vec![destination(AUTHORIZED_ADDRESS)],
+    );
+
+    let duplicate_account = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.create_position(
+            account(OWNER_ID),
+            1,
+            path_for(OWNER_ID, 1),
+            public_key,
+            account(CUSTODIAN_ID),
+            vec![destination(UNAUTHORIZED_ADDRESS)],
+        );
+    }))
+    .expect_err("a second pending claim on the implicit account must fail immediately");
+    assert!(panic_message(duplicate_account.as_ref())
+        .contains("implicit account already has a position"));
+    assert_eq!(contract.get_position(account(OWNER_ID), 1), None);
+
+    let duplicate_position = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.create_position(
+            account(OWNER_ID),
+            0,
+            path_for(OWNER_ID, 0),
+            public_key_for(&signing_key),
+            account(CUSTODIAN_ID),
+            vec![destination(AUTHORIZED_ADDRESS)],
+        );
+    }))
+    .expect_err("a duplicate owner position id must fail immediately");
+    assert!(panic_message(duplicate_position.as_ref()).contains("position already exists"));
+}
+
+#[test]
+fn wrong_path_derivation_key_cannot_activate_position() {
+    let expected_key = signing_key_for(OWNER_ID, 0);
+    let expected_public = public_key_for(&expected_key);
+    let wrong_path_public = public_key_for(&signing_key_for(OWNER_ID, 1));
+    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
+    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
+    create_position(
+        &mut contract,
+        OWNER_ID,
+        0,
+        expected_public.clone(),
+        CUSTODIAN_ID,
+        vec![destination(AUTHORIZED_ADDRESS)],
+    );
+
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    assert!(!contract.on_derived_key(account(OWNER_ID), 0, Ok(wrong_path_public)));
+    assert_eq!(contract.get_position(account(OWNER_ID), 0), None);
+    assert!(has_refund_receipt(OWNER_ID, NearToken::from_near(1)));
+
+    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
+    create_position(
+        &mut contract,
+        OWNER_ID,
+        0,
+        expected_public.clone(),
+        CUSTODIAN_ID,
+        vec![destination(AUTHORIZED_ADDRESS)],
+    );
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    assert!(contract.on_derived_key(account(OWNER_ID), 0, Ok(expected_public)));
+    assert!(contract.get_position(account(OWNER_ID), 0).is_some());
+}
+
+#[test]
+fn self_owned_key_cannot_activate_position() {
+    let self_owned_key = SigningKey::from_bytes(&[9_u8; 32]);
+    let self_owned_public = public_key_for(&self_owned_key);
+    let actual_derived_public = public_key_for(&signing_key_for(OWNER_ID, 0));
+    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
+    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
+    create_position(
+        &mut contract,
+        OWNER_ID,
+        0,
+        self_owned_public,
+        CUSTODIAN_ID,
+        vec![destination(AUTHORIZED_ADDRESS)],
+    );
+
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    assert!(!contract.on_derived_key(account(OWNER_ID), 0, Ok(actual_derived_public)));
+    assert_eq!(contract.get_position(account(OWNER_ID), 0), None);
+    let error = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.verify_signed_intent(
+            account(OWNER_ID),
+            0,
+            destination(AUTHORIZED_ADDRESS),
+            U128(1),
+            DEADLINE.to_string(),
+            nonce_for(OWNER_ID, 0, AUTHORIZED_ADDRESS, 1, 0),
+            SignatureResponse::Ed25519 {
+                signature: vec![0_u8; 64],
+            },
+        );
+    }))
+    .expect_err("a self-owned key must not become an accepted policy");
+    assert!(panic_message(error.as_ref()).contains("position does not exist"));
+}
+
+#[test]
+fn failed_derivation_is_retryable_by_owner_only() {
+    let signing_key = signing_key_for(OWNER_ID, 0);
+    let public_key = public_key_for(&signing_key);
+    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
+    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
+    create_position(
+        &mut contract,
+        OWNER_ID,
+        0,
+        public_key.clone(),
+        CUSTODIAN_ID,
+        vec![destination(AUTHORIZED_ADDRESS)],
+    );
+
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    let derivation_failure = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.on_derived_key(account(OWNER_ID), 0, Err(PromiseError::Failed));
+    }))
+    .expect_err("a failed derivation promise leaves the position pending");
+    assert!(panic_message(derivation_failure.as_ref()).contains("MPC key derivation failed"));
+    assert_eq!(contract.get_position(account(OWNER_ID), 0), None);
+
+    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
+    let duplicate = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.create_position(
+            account(OWNER_ID),
+            1,
+            path_for(OWNER_ID, 1),
+            public_key.clone(),
+            account(CUSTODIAN_ID),
+            vec![destination(UNAUTHORIZED_ADDRESS)],
+        );
+    }))
+    .expect_err("the pending reservation must still hold the implicit account");
+    assert!(panic_message(duplicate.as_ref()).contains("implicit account already has a position"));
+
+    context(CUSTODIAN_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    let unauthorized_retry = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.retry_derivation(account(OWNER_ID), 0);
+    }))
+    .expect_err("only the owner may retry derivation");
+    assert!(panic_message(unauthorized_retry.as_ref())
+        .contains("only the position owner may retry derivation"));
+
+    context(OWNER_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    let _ = contract.retry_derivation(account(OWNER_ID), 0);
+    let receipts = get_created_receipts();
+    assert_eq!(receipts.len(), 2);
+    let (target, method, args, _, _) = function_call(&receipts[0]);
+    assert_eq!(target, &account("v1.signer"));
+    assert_eq!(method, b"derived_public_key".as_slice());
+    assert_eq!(
+        near_sdk::serde_json::from_slice::<near_sdk::serde_json::Value>(args).unwrap(),
+        near_sdk::serde_json::json!({
+            "path": path_for(OWNER_ID, 0),
+            "predecessor": CONTRACT_ID,
+            "domain_id": 1,
+        })
+    );
+    let (_, method, args, _, _) = function_call(&receipts[1]);
+    assert_eq!(method, b"on_derived_key".as_slice());
+    assert_eq!(
+        near_sdk::serde_json::from_slice::<near_sdk::serde_json::Value>(args).unwrap(),
+        near_sdk::serde_json::json!({
+            "owner_id": OWNER_ID,
+            "position_id": 0,
+        })
+    );
+
+    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    assert!(contract.on_derived_key(account(OWNER_ID), 0, Ok(public_key)));
+    assert!(contract.get_position(account(OWNER_ID), 0).is_some());
+}
+
+#[test]
+fn underfunded_position_creation_is_rejected() {
+    let signing_key = signing_key_for(OWNER_ID, 0);
+    let public_key = public_key_for(&signing_key);
+    context(OWNER_ID, BLOCK_MS, NearToken::from_yoctonear(1));
+    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
+    let error = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.create_position(
+            account(OWNER_ID),
+            0,
+            path_for(OWNER_ID, 0),
+            public_key,
+            account(CUSTODIAN_ID),
+            vec![destination(AUTHORIZED_ADDRESS)],
+        );
+    }))
+    .expect_err("creation must fund the storage it consumes");
+    assert!(
+        panic_message(error.as_ref()).contains("attached deposit does not cover position storage")
+    );
+    assert_eq!(contract.get_position(account(OWNER_ID), 0), None);
+}
+
+#[test]
+fn duplicate_and_empty_destination_sets_are_rejected() {
+    let signing_key = signing_key_for(OWNER_ID, 0);
+    let public_key = public_key_for(&signing_key);
+    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
+    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
+
+    let empty = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.create_position(
+            account(OWNER_ID),
+            0,
+            path_for(OWNER_ID, 0),
+            public_key.clone(),
+            account(CUSTODIAN_ID),
+            Vec::new(),
+        );
+    }))
+    .expect_err("an empty destination set cannot authorize creation");
+    assert!(panic_message(empty.as_ref()).contains("at least one withdrawal destination"));
+
+    let duplicate = catch_unwind(AssertUnwindSafe(|| {
+        let _ = contract.create_position(
+            account(OWNER_ID),
+            0,
+            path_for(OWNER_ID, 0),
+            public_key,
+            account(CUSTODIAN_ID),
+            vec![
+                destination(AUTHORIZED_ADDRESS),
+                destination(AUTHORIZED_ADDRESS),
+            ],
+        );
+    }))
+    .expect_err("duplicate destinations must fail");
+    assert!(panic_message(duplicate.as_ref()).contains("duplicate withdrawal destination"));
+    assert_eq!(contract.get_position(account(OWNER_ID), 0), None);
 }
 
 #[test]
 fn unauthorized_destination_is_rejected_before_mpc_signing() {
     let mut fixture = fixture();
     context(OWNER_ID, BLOCK_MS, NearToken::from_yoctonear(0));
-    fixture
-        .contract
-        .update_position_permissions(fixture.position_id, vec![destination(AUTHORIZED_ADDRESS)]);
+    fixture.contract.update_position_permissions(
+        account(OWNER_ID),
+        fixture.position_id,
+        vec![destination(AUTHORIZED_ADDRESS)],
+    );
 
     context(CUSTODIAN_ID, BLOCK_MS, NearToken::from_yoctonear(0));
     let error = catch_unwind(AssertUnwindSafe(|| {
         let _ = fixture.contract.sign_withdrawal(
+            account(OWNER_ID),
             fixture.position_id,
             destination(UNAUTHORIZED_ADDRESS),
             U128(1),
         );
     }))
     .expect_err("an unauthorized destination must fail closed");
-    assert!(panic_message(error).contains("not authorized for this position"));
+    assert!(panic_message(error.as_ref()).contains("not authorized for this position"));
 }
 
 #[test]
 fn permissions_cannot_expand_custodian_authority() {
     let mut fixture = fixture();
-    let original = fixture.contract.get_position(fixture.position_id).unwrap();
+    let original = fixture
+        .contract
+        .get_position(account(OWNER_ID), fixture.position_id)
+        .unwrap();
     let added = destination("0x3333333333333333333333333333333333333333");
 
     context(OWNER_ID, BLOCK_MS, NearToken::from_yoctonear(0));
     let error = catch_unwind(AssertUnwindSafe(|| {
         fixture.contract.update_position_permissions(
+            account(OWNER_ID),
             fixture.position_id,
             vec![
                 destination(AUTHORIZED_ADDRESS),
@@ -247,24 +625,31 @@ fn permissions_cannot_expand_custodian_authority() {
         );
     }))
     .expect_err("the owner cannot expand permissions");
-    assert!(panic_message(error).contains("cannot expand"));
+    assert!(panic_message(error.as_ref()).contains("cannot expand"));
 
-    let after_rejection = fixture.contract.get_position(fixture.position_id).unwrap();
+    let after_rejection = fixture
+        .contract
+        .get_position(account(OWNER_ID), fixture.position_id)
+        .unwrap();
     assert_eq!(after_rejection, original);
 
     context(CUSTODIAN_ID, BLOCK_MS, NearToken::from_yoctonear(0));
     let error = catch_unwind(AssertUnwindSafe(|| {
-        fixture
-            .contract
-            .update_position_permissions(fixture.position_id, Vec::new());
+        fixture.contract.update_position_permissions(
+            account(OWNER_ID),
+            fixture.position_id,
+            Vec::new(),
+        );
     }))
     .expect_err("the custodian cannot alter permissions");
-    assert!(panic_message(error).contains("only the position owner"));
+    assert!(panic_message(error.as_ref()).contains("only the position owner"));
 
     context(OWNER_ID, BLOCK_MS, NearToken::from_yoctonear(0));
-    let narrowed = fixture
-        .contract
-        .update_position_permissions(fixture.position_id, vec![destination(AUTHORIZED_ADDRESS)]);
+    let narrowed = fixture.contract.update_position_permissions(
+        account(OWNER_ID),
+        fixture.position_id,
+        vec![destination(AUTHORIZED_ADDRESS)],
+    );
     assert_eq!(
         narrowed.allowed_destinations,
         BTreeSet::from([destination(AUTHORIZED_ADDRESS)])
@@ -276,6 +661,7 @@ fn permissions_cannot_expand_custodian_authority() {
 
     let error = catch_unwind(AssertUnwindSafe(|| {
         fixture.contract.update_position_permissions(
+            account(OWNER_ID),
             fixture.position_id,
             vec![
                 destination(AUTHORIZED_ADDRESS),
@@ -284,147 +670,40 @@ fn permissions_cannot_expand_custodian_authority() {
         );
     }))
     .expect_err("a removed destination cannot return");
-    assert!(panic_message(error).contains("cannot expand"));
-}
-
-#[test]
-fn position_stays_pending_until_the_reserved_path_key_matches() {
-    let signing_key = signing_key_for(0);
-    let expected = public_key_for(&signing_key);
-    let wrong_key = public_key_for(&signing_key_for(1));
-    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
-    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
-    let _ = contract.create_position(
-        expected.clone(),
-        account(CUSTODIAN_ID),
-        vec![destination(AUTHORIZED_ADDRESS)],
-    );
-
-    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
-    let error = catch_unwind(AssertUnwindSafe(|| {
-        contract.on_derived_key(0, Ok(wrong_key));
-    }))
-    .expect_err("a key for another path cannot activate the position");
-    assert!(panic_message(error).contains("does not match"));
-    assert_eq!(contract.get_position(0), None);
-
-    let error = catch_unwind(AssertUnwindSafe(|| {
-        let _ = contract.on_derived_key(0, Err(PromiseError::Failed));
-    }))
-    .expect_err("a failed derivation promise cannot activate the position");
-    assert!(panic_message(error).contains("MPC key derivation failed"));
-    assert_eq!(contract.get_position(0), None);
-
-    context(CUSTODIAN_ID, BLOCK_MS, NearToken::from_yoctonear(0));
-    let error = catch_unwind(AssertUnwindSafe(|| {
-        let _ = contract.sign_withdrawal(0, destination(AUTHORIZED_ADDRESS), U128(1));
-    }))
-    .expect_err("a pending position cannot sign");
-    assert!(panic_message(error).contains("position does not exist"));
-
-    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
-    assert_eq!(contract.on_derived_key(0, Ok(expected)), 0);
-    assert!(contract.get_position(0).is_some());
-}
-
-#[test]
-fn duplicate_and_empty_destination_sets_are_rejected() {
-    let signing_key = signing_key_for(0);
-    let public_key = public_key_for(&signing_key);
-    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
-    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
-
-    let empty = catch_unwind(AssertUnwindSafe(|| {
-        let _ = contract.create_position(public_key.clone(), account(CUSTODIAN_ID), Vec::new());
-    }))
-    .expect_err("an empty destination set cannot authorize creation");
-    assert!(panic_message(empty).contains("at least one withdrawal destination"));
-
-    let duplicate = catch_unwind(AssertUnwindSafe(|| {
-        let _ = contract.create_position(
-            public_key,
-            account(CUSTODIAN_ID),
-            vec![
-                destination(AUTHORIZED_ADDRESS),
-                destination(AUTHORIZED_ADDRESS),
-            ],
-        );
-    }))
-    .expect_err("duplicate destinations must fail");
-    assert!(panic_message(duplicate).contains("duplicate withdrawal destination"));
-    assert_eq!(contract.next_position_id(), 0);
-}
-
-#[test]
-fn underfunded_position_creation_is_rejected() {
-    let signing_key = signing_key_for(0);
-    let public_key = public_key_for(&signing_key);
-    context(OWNER_ID, BLOCK_MS, NearToken::from_yoctonear(1));
-    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
-    let error = catch_unwind(AssertUnwindSafe(|| {
-        let _ = contract.create_position(
-            public_key,
-            account(CUSTODIAN_ID),
-            vec![destination(AUTHORIZED_ADDRESS)],
-        );
-    }))
-    .expect_err("creation must fund the storage it consumes");
-    assert!(panic_message(error).contains("attached deposit does not cover position storage"));
-    assert_eq!(contract.next_position_id(), 0);
-}
-
-#[test]
-fn same_implicit_account_cannot_activate_twice() {
-    let signing_key = signing_key_for(0);
-    let public_key = public_key_for(&signing_key);
-    context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
-    let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
-    let _ = contract.create_position(
-        public_key.clone(),
-        account(CUSTODIAN_ID),
-        vec![destination(AUTHORIZED_ADDRESS)],
-    );
-    let _ = contract.create_position(
-        public_key.clone(),
-        account(CUSTODIAN_ID),
-        vec![destination(UNAUTHORIZED_ADDRESS)],
-    );
-
-    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
-    assert_eq!(contract.on_derived_key(0, Ok(public_key.clone())), 0);
-    let error = catch_unwind(AssertUnwindSafe(|| {
-        contract.on_derived_key(1, Ok(public_key));
-    }))
-    .expect_err("a second position cannot claim an active implicit account");
-    assert!(panic_message(error).contains("already has a position"));
-    assert_eq!(contract.get_position(1), None);
+    assert!(panic_message(error.as_ref()).contains("cannot expand"));
 }
 
 #[test]
 fn out_of_order_callbacks_keep_each_reserved_position_binding() {
-    let alice_key = signing_key_for(0);
-    let bob_key = signing_key_for(1);
+    let alice_key = signing_key_for(OWNER_ID, 0);
+    let bob_key = signing_key_for(OTHER_OWNER_ID, 0);
     let alice_public = public_key_for(&alice_key);
     let bob_public = public_key_for(&bob_key);
     context(OWNER_ID, BLOCK_MS, NearToken::from_near(1));
     let mut contract = AccountPermissions::new(account("v1.signer"), account("intents.near"));
-    let _ = contract.create_position(
+    create_position(
+        &mut contract,
+        OWNER_ID,
+        0,
         alice_public.clone(),
-        account(CUSTODIAN_ID),
+        CUSTODIAN_ID,
         vec![destination(AUTHORIZED_ADDRESS)],
     );
     context(OTHER_OWNER_ID, BLOCK_MS, NearToken::from_near(1));
-    let _ = contract.create_position(
+    create_position(
+        &mut contract,
+        OTHER_OWNER_ID,
+        0,
         bob_public.clone(),
-        account(CUSTODIAN_ID),
+        CUSTODIAN_ID,
         vec![destination(UNAUTHORIZED_ADDRESS)],
     );
 
     context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
-    assert_eq!(contract.on_derived_key(1, Ok(bob_public.clone())), 1);
-    assert_eq!(contract.on_derived_key(0, Ok(alice_public.clone())), 0);
-    let alice = contract.get_position(0).unwrap();
-    let bob = contract.get_position(1).unwrap();
+    assert!(contract.on_derived_key(account(OTHER_OWNER_ID), 0, Ok(bob_public.clone())));
+    assert!(contract.on_derived_key(account(OWNER_ID), 0, Ok(alice_public.clone())));
+    let alice = contract.get_position(account(OWNER_ID), 0).unwrap();
+    let bob = contract.get_position(account(OTHER_OWNER_ID), 0).unwrap();
     assert_eq!(alice.owner_id, account(OWNER_ID));
     assert_eq!(alice.mpc_public_key, alice_public);
     assert_eq!(
@@ -446,34 +725,41 @@ fn same_block_identical_requests_allocate_distinct_nonces() {
     let destination = destination(AUTHORIZED_ADDRESS);
     context(CUSTODIAN_ID, BLOCK_MS, NearToken::from_yoctonear(0));
     let first_hash = fixture.contract.withdrawal_intent_hash(
+        account(OWNER_ID),
         fixture.position_id,
         destination.clone(),
         U128(5_000_000),
     );
-    let _ =
-        fixture
-            .contract
-            .sign_withdrawal(fixture.position_id, destination.clone(), U128(5_000_000));
+    let _ = fixture.contract.sign_withdrawal(
+        account(OWNER_ID),
+        fixture.position_id,
+        destination.clone(),
+        U128(5_000_000),
+    );
     assert_eq!(
         fixture
             .contract
-            .get_position(fixture.position_id)
+            .get_position(account(OWNER_ID), fixture.position_id)
             .unwrap()
             .next_nonce,
         1
     );
     let second_hash = fixture.contract.withdrawal_intent_hash(
+        account(OWNER_ID),
         fixture.position_id,
         destination.clone(),
         U128(5_000_000),
     );
-    let _ = fixture
-        .contract
-        .sign_withdrawal(fixture.position_id, destination, U128(5_000_000));
+    let _ = fixture.contract.sign_withdrawal(
+        account(OWNER_ID),
+        fixture.position_id,
+        destination,
+        U128(5_000_000),
+    );
     assert_eq!(
         fixture
             .contract
-            .get_position(fixture.position_id)
+            .get_position(account(OWNER_ID), fixture.position_id)
             .unwrap()
             .next_nonce,
         2
@@ -487,13 +773,17 @@ fn sign_withdrawal_requests_path_bound_signature_and_contains_callback_args() {
     let allowed = destination(AUTHORIZED_ADDRESS);
     context(CUSTODIAN_ID, BLOCK_MS, NearToken::from_yoctonear(0));
     let expected_hash = fixture.contract.withdrawal_intent_hash(
+        account(OWNER_ID),
         fixture.position_id,
         allowed.clone(),
         U128(5_000_000),
     );
-    let _ = fixture
-        .contract
-        .sign_withdrawal(fixture.position_id, allowed.clone(), U128(5_000_000));
+    let _ = fixture.contract.sign_withdrawal(
+        account(OWNER_ID),
+        fixture.position_id,
+        allowed.clone(),
+        U128(5_000_000),
+    );
 
     let receipts = get_created_receipts();
     assert_eq!(receipts.len(), 2);
@@ -506,19 +796,21 @@ fn sign_withdrawal_requests_path_bound_signature_and_contains_callback_args() {
     assert_eq!(deposit, NearToken::from_yoctonear(1));
     assert_eq!(gas, Gas::from_tgas(50));
     let args = near_sdk::serde_json::from_slice::<near_sdk::serde_json::Value>(args).unwrap();
-    assert_eq!(args["request"]["path"], "account-permissions/0");
+    assert_eq!(args["request"]["path"], path_for(OWNER_ID, 0));
     assert_eq!(args["request"]["domain_id"], 1);
     assert_eq!(args["request"]["payload_v2"]["Eddsa"], expected_hash);
 
-    let expected_nonce = nonce_for(0, AUTHORIZED_ADDRESS, 5_000_000, 0);
+    let expected_nonce = nonce_for(OWNER_ID, 0, AUTHORIZED_ADDRESS, 5_000_000, 0);
     let (target, method, args, deposit, gas) = function_call(&receipts[1]);
     assert_eq!(target, &account(CONTRACT_ID));
     assert_eq!(method, b"on_signature".as_slice());
     assert_eq!(deposit, NearToken::from_yoctonear(0));
-    assert_eq!(gas, Gas::from_tgas(40));
+    assert_eq!(gas, Gas::from_tgas(SIGNATURE_CALLBACK_GAS_TGAS));
+    assert!(gas > Gas::from_tgas(INTENTS_EXECUTE_GAS_TGAS));
     assert_eq!(
         near_sdk::serde_json::from_slice::<near_sdk::serde_json::Value>(args).unwrap(),
         near_sdk::serde_json::json!({
+            "owner_id": OWNER_ID,
             "position_id": 0,
             "destination": { "token": TOKEN_ID, "address": AUTHORIZED_ADDRESS },
             "amount": "5000000",
@@ -529,7 +821,7 @@ fn sign_withdrawal_requests_path_bound_signature_and_contains_callback_args() {
     assert_eq!(
         fixture
             .contract
-            .get_position(fixture.position_id)
+            .get_position(account(OWNER_ID), fixture.position_id)
             .unwrap()
             .next_nonce,
         1
@@ -542,16 +834,23 @@ fn signature_callback_submits_verified_intent_and_fails_closed() {
     let allowed = destination(AUTHORIZED_ADDRESS);
     context(CUSTODIAN_ID, BLOCK_MS, NearToken::from_yoctonear(0));
     let hash_hex = fixture.contract.withdrawal_intent_hash(
+        account(OWNER_ID),
         fixture.position_id,
         allowed.clone(),
         U128(5_000_000),
     );
     let hash: [u8; 32] = hex::decode(hash_hex).unwrap().try_into().unwrap();
-    let nonce = nonce_for(fixture.position_id, AUTHORIZED_ADDRESS, 5_000_000, 0);
+    let nonce = nonce_for(OWNER_ID, 0, AUTHORIZED_ADDRESS, 5_000_000, 0);
     let signature = fixture.signing_key.sign(&hash);
 
-    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    context_with_gas(
+        CONTRACT_ID,
+        BLOCK_MS,
+        NearToken::from_yoctonear(0),
+        Gas::from_tgas(SIGNATURE_CALLBACK_GAS_TGAS),
+    );
     let _ = fixture.contract.on_signature(
+        account(OWNER_ID),
         fixture.position_id,
         allowed.clone(),
         U128(5_000_000),
@@ -568,7 +867,7 @@ fn signature_callback_submits_verified_intent_and_fails_closed() {
     assert_eq!(target, &account("intents.near"));
     assert_eq!(method, b"execute_intents".as_slice());
     assert_eq!(deposit, NearToken::from_yoctonear(0));
-    assert_eq!(gas, Gas::from_tgas(40));
+    assert_eq!(gas, Gas::from_tgas(INTENTS_EXECUTE_GAS_TGAS));
     let args = near_sdk::serde_json::from_slice::<near_sdk::serde_json::Value>(args).unwrap();
     assert_eq!(args["signed"].as_array().unwrap().len(), 1);
     let signed = &args["signed"][0];
@@ -594,9 +893,15 @@ fn signature_callback_submits_verified_intent_and_fails_closed() {
         )
     );
 
-    context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    context_with_gas(
+        CONTRACT_ID,
+        BLOCK_MS,
+        NearToken::from_yoctonear(0),
+        Gas::from_tgas(SIGNATURE_CALLBACK_GAS_TGAS),
+    );
     let error = catch_unwind(AssertUnwindSafe(|| {
         let _ = fixture.contract.on_signature(
+            account(OWNER_ID),
             fixture.position_id,
             allowed,
             U128(5_000_000),
@@ -606,8 +911,60 @@ fn signature_callback_submits_verified_intent_and_fails_closed() {
         );
     }))
     .expect_err("a failed MPC promise must not submit an intent");
-    assert!(panic_message(error).contains("MPC signing failed"));
+    assert!(panic_message(error.as_ref()).contains("MPC signing failed"));
     assert!(get_created_receipts().is_empty());
+}
+
+#[test]
+fn signature_callback_budget_covers_verification_and_execution() {
+    let mut fixture = fixture();
+    let allowed = destination(AUTHORIZED_ADDRESS);
+    context(CUSTODIAN_ID, BLOCK_MS, NearToken::from_yoctonear(0));
+    let hash_hex = fixture.contract.withdrawal_intent_hash(
+        account(OWNER_ID),
+        fixture.position_id,
+        allowed.clone(),
+        U128(5_000_000),
+    );
+    let _ = fixture.contract.sign_withdrawal(
+        account(OWNER_ID),
+        fixture.position_id,
+        allowed.clone(),
+        U128(5_000_000),
+    );
+    let receipts = get_created_receipts();
+    let (_, method, _, _, callback_gas) = function_call(&receipts[1]);
+    assert_eq!(method, b"on_signature".as_slice());
+    assert_eq!(callback_gas, Gas::from_tgas(SIGNATURE_CALLBACK_GAS_TGAS));
+    assert!(callback_gas >= Gas::from_tgas(INTENTS_EXECUTE_GAS_TGAS * 2));
+
+    let hash: [u8; 32] = hex::decode(hash_hex).unwrap().try_into().unwrap();
+    let nonce = nonce_for(OWNER_ID, 0, AUTHORIZED_ADDRESS, 5_000_000, 0);
+    let signature = fixture.signing_key.sign(&hash);
+    context_with_gas(
+        CONTRACT_ID,
+        BLOCK_MS,
+        NearToken::from_yoctonear(0),
+        callback_gas,
+    );
+    let _ = fixture.contract.on_signature(
+        account(OWNER_ID),
+        fixture.position_id,
+        allowed,
+        U128(5_000_000),
+        DEADLINE.to_string(),
+        nonce,
+        Ok(SignatureResponse::Ed25519 {
+            signature: signature.to_bytes().to_vec(),
+        }),
+    );
+    let receipts = get_created_receipts();
+    assert_eq!(receipts.len(), 1);
+    let (target, method, _, _, execute_gas) = function_call(&receipts[0]);
+    assert_eq!(target, &account("intents.near"));
+    assert_eq!(method, b"execute_intents".as_slice());
+    assert_eq!(execute_gas, Gas::from_tgas(INTENTS_EXECUTE_GAS_TGAS));
+    assert!(callback_gas >= execute_gas);
 }
 
 #[test]
@@ -616,16 +973,18 @@ fn authorized_destination_produces_a_verifiable_signed_intent() {
     let allowed = destination(AUTHORIZED_ADDRESS);
     context(CUSTODIAN_ID, BLOCK_MS, NearToken::from_yoctonear(0));
     let hash_hex = fixture.contract.withdrawal_intent_hash(
+        account(OWNER_ID),
         fixture.position_id,
         allowed.clone(),
         U128(5_000_000),
     );
     let hash: [u8; 32] = hex::decode(hash_hex).unwrap().try_into().unwrap();
-    let nonce = nonce_for(fixture.position_id, AUTHORIZED_ADDRESS, 5_000_000, 0);
+    let nonce = nonce_for(OWNER_ID, 0, AUTHORIZED_ADDRESS, 5_000_000, 0);
     let signature = fixture.signing_key.sign(&hash);
 
     context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
     let signed: SignedIntentPayload = fixture.contract.verify_signed_intent(
+        account(OWNER_ID),
         fixture.position_id,
         allowed,
         U128(5_000_000),
@@ -671,10 +1030,11 @@ fn authorized_destination_produces_a_verifiable_signed_intent() {
 fn invalid_mpc_signature_is_rejected() {
     let fixture = fixture();
     let allowed = destination(AUTHORIZED_ADDRESS);
-    let nonce = nonce_for(fixture.position_id, AUTHORIZED_ADDRESS, 1, 0);
+    let nonce = nonce_for(OWNER_ID, 0, AUTHORIZED_ADDRESS, 1, 0);
     context(CONTRACT_ID, BLOCK_MS, NearToken::from_yoctonear(0));
     let error = catch_unwind(AssertUnwindSafe(|| {
         let _ = fixture.contract.verify_signed_intent(
+            account(OWNER_ID),
             fixture.position_id,
             allowed,
             U128(1),
@@ -686,5 +1046,5 @@ fn invalid_mpc_signature_is_rejected() {
         );
     }))
     .expect_err("an invalid signature must fail closed");
-    assert!(panic_message(error).contains("signature verification failed"));
+    assert!(panic_message(error.as_ref()).contains("signature verification failed"));
 }

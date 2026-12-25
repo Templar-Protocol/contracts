@@ -6,7 +6,7 @@
 //! authority. Every signing callback verifies the MPC signature against the
 //! bound key before submitting a NEP-413 intent.
 
-#![allow(clippy::needless_pass_by_value)]
+#![allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 
 use std::collections::BTreeSet;
 
@@ -28,7 +28,7 @@ const MPC_DOMAIN_ID: u64 = 1;
 const DERIVE_GAS_TGAS: u64 = 20;
 const DERIVE_CALLBACK_GAS_TGAS: u64 = 20;
 const MPC_SIGN_GAS_TGAS: u64 = 50;
-const SIGNATURE_CALLBACK_GAS_TGAS: u64 = 40;
+const SIGNATURE_CALLBACK_GAS_TGAS: u64 = 80;
 const INTENTS_EXECUTE_GAS_TGAS: u64 = 40;
 const DERIVED_KEY_CALLBACK_METHOD: &str = "on_derived_key";
 const SIGNATURE_CALLBACK_METHOD: &str = "on_signature";
@@ -59,6 +59,13 @@ pub struct PositionPermission {
 }
 
 #[near(serializers = [borsh])]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PositionKey {
+    owner_id: AccountId,
+    position_id: u64,
+}
+
+#[near(serializers = [borsh])]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingPosition {
     owner_id: AccountId,
@@ -66,6 +73,7 @@ struct PendingPosition {
     implicit_account_id: AccountId,
     mpc_public_key: PublicKey,
     allowed_destinations: BTreeSet<WithdrawalDestination>,
+    deposit: NearToken,
 }
 
 #[near(serializers = [borsh])]
@@ -86,6 +94,7 @@ struct DerivedPublicKeyArgs {
 #[near(serializers = [json])]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DerivedKeyCallbackArgs {
+    owner_id: AccountId,
     position_id: u64,
 }
 
@@ -120,6 +129,7 @@ pub enum SignatureResponse {
 #[near(serializers = [json])]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CallbackArgs {
+    owner_id: AccountId,
     position_id: u64,
     destination: WithdrawalDestination,
     amount: U128,
@@ -178,9 +188,8 @@ enum WithdrawIntent {
 pub struct AccountPermissions {
     mpc_signer: AccountId,
     intents_contract: AccountId,
-    positions: LookupMap<u64, PositionState>,
-    account_positions: LookupMap<AccountId, u64>,
-    next_position_id: u64,
+    positions: LookupMap<PositionKey, PositionState>,
+    account_positions: LookupMap<AccountId, PositionKey>,
 }
 
 #[near]
@@ -192,21 +201,34 @@ impl AccountPermissions {
             intents_contract,
             positions: LookupMap::new(POSITIONS_PREFIX),
             account_positions: LookupMap::new(ACCOUNTS_PREFIX),
-            next_position_id: 0,
         }
     }
 
-    /// Reserves a stable position path and asks the fixed MPC contract for its key.
+    /// Reserves a stable owner-scoped position path and asks the fixed MPC contract for its key.
     ///
-    /// The position stays pending and cannot sign until the callback verifies the
-    /// derived key for this exact path and the current contract account.
+    /// The predecessor must authorize the exact owner, position id, derivation
+    /// path, policy key, caller, and destination routes. Duplicate pending claims
+    /// fail here, not during the callback. The position stays pending until the
+    /// callback verifies the derived key, and the owner may retry transient
+    /// derivation failures.
     #[payable]
     pub fn create_position(
         &mut self,
+        owner_id: AccountId,
+        position_id: u64,
+        derivation_path: String,
         mpc_public_key: PublicKey,
         authorized_caller: AccountId,
         allowed_destinations: Vec<WithdrawalDestination>,
     ) -> Promise {
+        require!(
+            env::predecessor_account_id() == owner_id,
+            "only the intended position owner may authorize creation"
+        );
+        require!(
+            derivation_path == position_derivation_path(&owner_id, position_id),
+            "derivation path does not match the authorized owner and position id"
+        );
         let key_bytes = ed25519_key_bytes(&mpc_public_key);
         let implicit_account_id = implicit_account_id(key_bytes);
         let allowed = collect_destinations(&allowed_destinations, false);
@@ -215,36 +237,122 @@ impl AccountPermissions {
             env::attached_deposit() >= required,
             "attached deposit does not cover position storage"
         );
+        let key = PositionKey {
+            owner_id,
+            position_id,
+        };
+        require!(
+            !self.positions.contains_key(&key),
+            "position already exists"
+        );
         require!(
             !self.account_positions.contains_key(&implicit_account_id),
             "implicit account already has a position"
         );
-
-        let position_id = self.next_position_id;
-        let Some(next_position_id) = position_id.checked_add(1) else {
-            env::panic_str("position id overflow");
-        };
         let pending = PendingPosition {
-            owner_id: env::predecessor_account_id(),
+            owner_id: key.owner_id.clone(),
             authorized_caller,
-            implicit_account_id,
+            implicit_account_id: implicit_account_id.clone(),
             mpc_public_key,
             allowed_destinations: allowed,
+            deposit: env::attached_deposit(),
         };
+        self.account_positions
+            .insert(implicit_account_id, key.clone());
         self.positions
-            .insert(position_id, PositionState::Pending(pending));
-        self.next_position_id = next_position_id;
+            .insert(key.clone(), PositionState::Pending(pending));
+        self.request_derived_key(&key)
+    }
 
+    #[private]
+    pub fn on_derived_key(
+        &mut self,
+        owner_id: AccountId,
+        position_id: u64,
+        #[callback_result] derived_key: Result<PublicKey, PromiseError>,
+    ) -> bool {
+        let key = PositionKey {
+            owner_id,
+            position_id,
+        };
+        let state = self
+            .positions
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| env::panic_str("position does not exist"));
+        let PositionState::Pending(pending) = state else {
+            env::panic_str("position is already active");
+        };
+        let Ok(derived_key) = derived_key else {
+            env::panic_str("MPC key derivation failed");
+        };
+        if derived_key != pending.mpc_public_key {
+            if self.account_positions.get(&pending.implicit_account_id) == Some(&key) {
+                self.account_positions.remove(&pending.implicit_account_id);
+            }
+            self.positions.remove(&key);
+            Promise::new(pending.owner_id)
+                .transfer(pending.deposit)
+                .detach();
+            return false;
+        }
+        require!(
+            self.account_positions.get(&pending.implicit_account_id) == Some(&key),
+            "implicit account is not reserved for this position"
+        );
+        self.positions.insert(
+            key,
+            PositionState::Active(PositionPermission {
+                owner_id: pending.owner_id,
+                authorized_caller: pending.authorized_caller,
+                implicit_account_id: pending.implicit_account_id,
+                mpc_public_key: pending.mpc_public_key,
+                allowed_destinations: pending.allowed_destinations,
+                next_nonce: 0,
+            }),
+        );
+        true
+    }
+
+    /// Reissues key derivation for a pending position with its stored policy key.
+    pub fn retry_derivation(&mut self, owner_id: AccountId, position_id: u64) -> Promise {
+        let key = PositionKey {
+            owner_id,
+            position_id,
+        };
+        let state = self
+            .positions
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| env::panic_str("position does not exist"));
+        let PositionState::Pending(pending) = state else {
+            env::panic_str("position is already active");
+        };
+        require!(
+            env::predecessor_account_id() == pending.owner_id,
+            "only the position owner may retry derivation"
+        );
+        require!(
+            self.account_positions.get(&pending.implicit_account_id) == Some(&key),
+            "implicit account is not reserved for this position"
+        );
+        self.request_derived_key(&key)
+    }
+
+    fn request_derived_key(&self, key: &PositionKey) -> Promise {
         let derive_args = encode_json(
             &DerivedPublicKeyArgs {
-                path: derivation_path(position_id),
+                path: position_derivation_path(&key.owner_id, key.position_id),
                 predecessor: env::current_account_id(),
                 domain_id: MPC_DOMAIN_ID,
             },
             "failed to encode key derivation request",
         );
         let callback_args = encode_json(
-            &DerivedKeyCallbackArgs { position_id },
+            &DerivedKeyCallbackArgs {
+                owner_id: key.owner_id.clone(),
+                position_id: key.position_id,
+            },
             "failed to encode derivation callback",
         );
         Promise::new(self.mpc_signer.clone())
@@ -262,57 +370,16 @@ impl AccountPermissions {
             ))
     }
 
-    #[private]
-    pub fn on_derived_key(
-        &mut self,
-        position_id: u64,
-        #[callback_result] derived_key: Result<PublicKey, PromiseError>,
-    ) -> u64 {
-        let state = self
-            .positions
-            .get(&position_id)
-            .cloned()
-            .unwrap_or_else(|| env::panic_str("position does not exist"));
-        let PositionState::Pending(pending) = state else {
-            env::panic_str("position is already active");
-        };
-        let Ok(derived_key) = derived_key else {
-            env::panic_str("MPC key derivation failed");
-        };
-        require!(
-            derived_key == pending.mpc_public_key,
-            "derived MPC key does not match the reserved position path"
-        );
-        require!(
-            !self
-                .account_positions
-                .contains_key(&pending.implicit_account_id),
-            "implicit account already has a position"
-        );
-        self.account_positions
-            .insert(pending.implicit_account_id.clone(), position_id);
-        self.positions.insert(
-            position_id,
-            PositionState::Active(PositionPermission {
-                owner_id: pending.owner_id,
-                authorized_caller: pending.authorized_caller,
-                implicit_account_id: pending.implicit_account_id,
-                mpc_public_key: pending.mpc_public_key,
-                allowed_destinations: pending.allowed_destinations,
-                next_nonce: 0,
-            }),
-        );
-        position_id
-    }
-
     /// Owners may only remove destinations. Any attempt to expand the set fails closed.
     pub fn update_position_permissions(
         &mut self,
+        owner_id: AccountId,
         position_id: u64,
         allowed_destinations: Vec<WithdrawalDestination>,
     ) -> PositionPermission {
+        let key = position_key(&owner_id, position_id);
         let mut permission = self
-            .position(position_id)
+            .position(&key)
             .unwrap_or_else(|| env::panic_str("position does not exist"));
         require!(
             env::predecessor_account_id() == permission.owner_id,
@@ -326,28 +393,29 @@ impl AccountPermissions {
         if replacement != permission.allowed_destinations {
             permission.allowed_destinations = replacement;
             self.positions
-                .insert(position_id, PositionState::Active(permission.clone()));
+                .insert(key, PositionState::Active(permission.clone()));
         }
         permission
     }
 
-    pub fn get_position(&self, position_id: u64) -> Option<PositionPermission> {
-        self.position(position_id)
-    }
-
-    pub fn next_position_id(&self) -> u64 {
-        self.next_position_id
+    pub fn get_position(
+        &self,
+        owner_id: AccountId,
+        position_id: u64,
+    ) -> Option<PositionPermission> {
+        self.position(&position_key(&owner_id, position_id))
     }
 
     /// Returns the next NEP-413 hash for this position at the current block.
     pub fn withdrawal_intent_hash(
         &self,
+        owner_id: AccountId,
         position_id: u64,
         destination: WithdrawalDestination,
         amount: U128,
     ) -> String {
         let permission = self
-            .position(position_id)
+            .position(&position_key(&owner_id, position_id))
             .unwrap_or_else(|| env::panic_str("position does not exist"));
         let deadline = deadline_for_block();
         let nonce = nonce_for(
@@ -372,12 +440,14 @@ impl AccountPermissions {
     /// Requests one MPC signature for a withdrawal to a pre-authorized destination.
     pub fn sign_withdrawal(
         &mut self,
+        owner_id: AccountId,
         position_id: u64,
         destination: WithdrawalDestination,
         amount: U128,
     ) -> Promise {
+        let key = position_key(&owner_id, position_id);
         let mut permission = self
-            .position(position_id)
+            .position(&key)
             .unwrap_or_else(|| env::panic_str("position does not exist"));
         require!(
             env::predecessor_account_id() == permission.authorized_caller,
@@ -396,7 +466,7 @@ impl AccountPermissions {
         };
         permission.next_nonce = next_nonce;
         self.positions
-            .insert(position_id, PositionState::Active(permission.clone()));
+            .insert(key, PositionState::Active(permission.clone()));
 
         let deadline = deadline_for_block();
         let nonce = nonce_for(
@@ -417,13 +487,14 @@ impl AccountPermissions {
         let request = SignArgs {
             request: SignRequest {
                 payload: Payload::Eddsa(hex::encode(hash)),
-                path: derivation_path(position_id),
+                path: position_derivation_path(&owner_id, position_id),
                 domain_id: MPC_DOMAIN_ID,
             },
         };
         let sign_args = encode_json(&request, "failed to encode MPC sign request");
         let callback_args = encode_json(
             &CallbackArgs {
+                owner_id,
                 position_id,
                 destination,
                 amount,
@@ -449,6 +520,7 @@ impl AccountPermissions {
 
     pub fn verify_signed_intent(
         &self,
+        owner_id: AccountId,
         position_id: u64,
         destination: WithdrawalDestination,
         amount: U128,
@@ -457,7 +529,7 @@ impl AccountPermissions {
         response: SignatureResponse,
     ) -> SignedIntentPayload {
         let permission = self
-            .position(position_id)
+            .position(&position_key(&owner_id, position_id))
             .unwrap_or_else(|| env::panic_str("position does not exist"));
         require!(
             permission.allowed_destinations.contains(&destination),
@@ -504,6 +576,7 @@ impl AccountPermissions {
     #[private]
     pub fn on_signature(
         &mut self,
+        owner_id: AccountId,
         position_id: u64,
         destination: WithdrawalDestination,
         amount: U128,
@@ -514,8 +587,15 @@ impl AccountPermissions {
         let Ok(response) = response else {
             env::panic_str("MPC signing failed");
         };
-        let signed =
-            self.verify_signed_intent(position_id, destination, amount, deadline, nonce, response);
+        let signed = self.verify_signed_intent(
+            owner_id,
+            position_id,
+            destination,
+            amount,
+            deadline,
+            nonce,
+            response,
+        );
         let args = encode_json(
             &ExecuteIntentsArgs {
                 signed: vec![signed],
@@ -530,11 +610,18 @@ impl AccountPermissions {
         )
     }
 
-    fn position(&self, position_id: u64) -> Option<PositionPermission> {
-        match self.positions.get(&position_id) {
+    fn position(&self, key: &PositionKey) -> Option<PositionPermission> {
+        match self.positions.get(key) {
             Some(PositionState::Active(permission)) => Some(permission.clone()),
             Some(PositionState::Pending(_)) | None => None,
         }
+    }
+}
+
+fn position_key(owner_id: &AccountId, position_id: u64) -> PositionKey {
+    PositionKey {
+        owner_id: owner_id.clone(),
+        position_id,
     }
 }
 
@@ -615,8 +702,8 @@ fn validate_destination(destination: &WithdrawalDestination) {
     );
 }
 
-fn derivation_path(position_id: u64) -> String {
-    format!("account-permissions/{position_id}")
+fn position_derivation_path(owner_id: &AccountId, position_id: u64) -> String {
+    format!("account-permissions/{owner_id}/{position_id}")
 }
 
 fn deadline_for_block() -> String {
