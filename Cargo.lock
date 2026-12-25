@@ -12967,6 +12967,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "templar-account-permissions-contract"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bs58 0.5.1",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "hex",
+ "near-sdk",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "templar-accumulator"
 version = "0.2.2"
 dependencies = [
