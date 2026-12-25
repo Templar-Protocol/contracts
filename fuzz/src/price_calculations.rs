@@ -6,9 +6,23 @@ pub const QUANTUM: Decimal = Decimal::from_repr([1, 0, 0, 0, 0, 0, 0, 0]);
 
 /// Exact floor of `numerator * 10^exponent / denominator` in Decimal's representation.
 ///
-/// The fuzz target bounds the exponent gap to 26 decimal digits, within the exact
-/// `Valuation::ratio` path. Integer arithmetic avoids using either observed conversion
-/// result to choose the tolerance.
+/// # Derivation for the bounded fuzz domain
+///
+/// `PricePair::new` subtracts asset decimals and validates integers; `valuation`
+/// multiplies integer coefficients without Decimal rounding. Both conversions call
+/// `Valuation::ratio` directly. Let `S = 2^128` and `g = exponent`. `Decimal::from`
+/// maps a positive integer `n` to `nS` exactly. For `g >= 0`, `mul_pow10` also
+/// multiplies exactly. For `g < 0`, it floors `nS / 10^-g`, and the subsequent
+/// division floors that result by `d`. Positive integers satisfy
+/// `floor(floor(x / a) / b) = floor(x / (a*b))`, so both paths yield one floor of
+/// `nS * 10^g / d`, which this function evaluates independently with `BigUint`.
+///
+/// The target's coefficients stay below `2^31` and `|g| <= 26`, so the positive
+/// scaled numerator occupies at most 246 bits; its full 128-bit division shift
+/// occupies at most 374 bits. That leaves `ratio`'s exact leading-zero division
+/// path, outside its coarse power-of-two fallback. One `QUANTUM` around this
+/// exact floor preserves legitimate fixed-point tolerance without consulting
+/// either observed conversion result.
 pub fn quantized_ratio(numerator: u64, exponent: i32, denominator: u64) -> Decimal {
     assert!(denominator > 0, "ratio denominator must be nonzero");
     assert!(
