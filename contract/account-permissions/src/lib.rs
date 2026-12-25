@@ -1,52 +1,52 @@
-//! Per-position destination permissions for MPC-signed implicit-account withdrawals.
+//! Per-position withdrawal controls for MPC-derived implicit accounts.
 //!
-//! A position binds one Ed25519 implicit account, one withdrawal caller, and one
-//! exact set of `(token, destination address)` routes. Creation is the only point
-//! where destinations enter the policy; the owner may later remove routes but may
-//! never add one, replace the caller, or rotate the bound key. Every signing
-//! request checks the caller and route before asking the fixed MPC signer for the
-//! position path, and the callback verifies the returned Ed25519 signature against
-//! the bound key before submitting the NEP-413 intent to the fixed intents contract.
+//! Positions reserve a stable MPC derivation path, bind the resulting Ed25519
+//! implicit account, and accept a write-once set of withdrawal destinations.
+//! Owners may narrow destinations but cannot rotate keys, callers, or expand
+//! authority. Every signing callback verifies the MPC signature against the
+//! bound key before submitting a NEP-413 intent.
 
-// `#[near]` method arguments arrive by value even when only read.
 #![allow(clippy::needless_pass_by_value)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
 use near_sdk::{
-    env, json_types::U128, near, require, serde::Serialize, AccountId, Gas, NearToken,
-    PanicOnDefault, Promise, PublicKey,
+    env, json_types::U128, near, require, serde::Serialize, store::LookupMap, AccountId, Gas,
+    NearToken, PanicOnDefault, Promise, PromiseError, PublicKey,
 };
 use sha2::{Digest, Sha256};
 
-const OFFCHAIN_PREFIX_TAG: u32 = 2_147_484_061;
+const POSITIONS_PREFIX: &[u8] = b"p";
+const ACCOUNTS_PREFIX: &[u8] = b"a";
 const STORAGE_BASE_BYTES: usize = 1_024;
 const STORAGE_DESTINATION_OVERHEAD: usize = 64;
 const MAX_DESTINATIONS: usize = 32;
-const MAX_PART_LEN: usize = 256;
+const MAX_ADDRESS_LEN: usize = 256;
 const MPC_DOMAIN_ID: u64 = 1;
+const DERIVE_GAS_TGAS: u64 = 20;
+const DERIVE_CALLBACK_GAS_TGAS: u64 = 20;
 const MPC_SIGN_GAS_TGAS: u64 = 50;
 const SIGNATURE_CALLBACK_GAS_TGAS: u64 = 40;
-const INTENTS_EXECUTE_GAS_TGAS: u64 = 30;
+const INTENTS_EXECUTE_GAS_TGAS: u64 = 40;
+const DERIVED_KEY_CALLBACK_METHOD: &str = "on_derived_key";
 const SIGNATURE_CALLBACK_METHOD: &str = "on_signature";
 const INTENT_STANDARD: &str = "nep413";
 const WITHDRAWAL_MEMO_PREFIX: &str = "WITHDRAW_TO:";
 const SIGNATURE_DEADLINE_MS: u64 = 5 * 60 * 1_000;
+// NEP-413 off-chain message prefix tag: (1 << 31) + 413.
+const OFFCHAIN_PREFIX_TAG: u32 = 2_147_484_061;
 
 /// One externally held destination that a position permits.
-///
-/// The token identifies the chain-specific asset, and address is copied verbatim
-/// into the intent's WITHDRAW_TO memo.
 #[near(serializers = [borsh, json])]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WithdrawalDestination {
-    pub token: String,
+    pub token: AccountId,
     pub address: String,
 }
 
-/// Immutable account permissions for one MPC-derived implicit account.
+/// Active, immutable account permissions for one MPC-derived implicit account.
 #[near(serializers = [borsh, json])]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PositionPermission {
@@ -55,6 +55,38 @@ pub struct PositionPermission {
     pub implicit_account_id: AccountId,
     pub mpc_public_key: PublicKey,
     pub allowed_destinations: BTreeSet<WithdrawalDestination>,
+    pub next_nonce: u64,
+}
+
+#[near(serializers = [borsh])]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingPosition {
+    owner_id: AccountId,
+    authorized_caller: AccountId,
+    implicit_account_id: AccountId,
+    mpc_public_key: PublicKey,
+    allowed_destinations: BTreeSet<WithdrawalDestination>,
+}
+
+#[near(serializers = [borsh])]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PositionState {
+    Pending(PendingPosition),
+    Active(PositionPermission),
+}
+
+#[near(serializers = [json])]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DerivedPublicKeyArgs {
+    path: String,
+    predecessor: AccountId,
+    domain_id: u64,
+}
+
+#[near(serializers = [json])]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DerivedKeyCallbackArgs {
+    position_id: u64,
 }
 
 #[near(serializers = [json])]
@@ -75,20 +107,14 @@ struct SignRequest {
 #[near(serializers = [json])]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Payload {
-    Eddsa(#[serde(with = "hex::serde")] Vec<u8>),
-}
-
-#[near(serializers = [json])]
-#[serde(tag = "scheme")]
-#[derive(Debug)]
-pub enum SignatureResponse {
-    Ed25519 { signature: Vec<u8> },
+    Eddsa(String),
 }
 
 #[near(serializers = [json])]
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ExecuteIntentsArgs {
-    signed: Vec<SignedIntentPayload>,
+#[serde(tag = "scheme")]
+pub enum SignatureResponse {
+    Ed25519 { signature: Vec<u8> },
 }
 
 #[near(serializers = [json])]
@@ -98,6 +124,7 @@ struct CallbackArgs {
     destination: WithdrawalDestination,
     amount: U128,
     deadline: String,
+    nonce: [u8; 32],
 }
 
 #[near(serializers = [json])]
@@ -105,12 +132,12 @@ struct CallbackArgs {
 pub struct IntentPayload {
     pub message: String,
     pub nonce: String,
-    pub recipient: String,
+    pub recipient: AccountId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callback_url: Option<String>,
 }
 
-/// Standard NEP-413 signed intent payload, ready for intents.near execution.
+/// Standard NEP-413 signed intent payload, ready for intents execution.
 #[near(serializers = [json])]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedIntentPayload {
@@ -118,6 +145,12 @@ pub struct SignedIntentPayload {
     pub public_key: String,
     pub signature: String,
     pub standard: String,
+}
+
+#[near(serializers = [json])]
+#[derive(Clone, Debug)]
+struct ExecuteIntentsArgs {
+    signed: Vec<SignedIntentPayload>,
 }
 
 #[near(serializers = [json])]
@@ -133,8 +166,8 @@ struct UnsignedIntent {
 #[serde(tag = "intent", rename_all = "snake_case")]
 enum WithdrawIntent {
     FtWithdraw {
-        token: String,
-        receiver_id: String,
+        token: AccountId,
+        receiver_id: AccountId,
         amount: String,
         memo: String,
     },
@@ -145,8 +178,8 @@ enum WithdrawIntent {
 pub struct AccountPermissions {
     mpc_signer: AccountId,
     intents_contract: AccountId,
-    positions: BTreeMap<u64, PositionPermission>,
-    account_positions: BTreeMap<AccountId, u64>,
+    positions: LookupMap<u64, PositionState>,
+    account_positions: LookupMap<AccountId, u64>,
     next_position_id: u64,
 }
 
@@ -157,30 +190,25 @@ impl AccountPermissions {
         Self {
             mpc_signer,
             intents_contract,
-            positions: BTreeMap::new(),
-            account_positions: BTreeMap::new(),
+            positions: LookupMap::new(POSITIONS_PREFIX),
+            account_positions: LookupMap::new(ACCOUNTS_PREFIX),
             next_position_id: 0,
         }
     }
 
-    /// Creates a write-once permission boundary for a new MPC-derived account.
+    /// Reserves a stable position path and asks the fixed MPC contract for its key.
     ///
-    /// Only the owner may later remove destinations. Neither the owner nor the
-    /// authorized caller can replace the account key, derivation path, caller,
-    /// or add destinations after creation.
+    /// The position stays pending and cannot sign until the callback verifies the
+    /// derived key for this exact path and the current contract account.
     #[payable]
     pub fn create_position(
         &mut self,
         mpc_public_key: PublicKey,
         authorized_caller: AccountId,
         allowed_destinations: Vec<WithdrawalDestination>,
-    ) -> u64 {
+    ) -> Promise {
         let key_bytes = ed25519_key_bytes(&mpc_public_key);
-        let implicit_account_id: AccountId = match hex::encode(key_bytes).parse() {
-            Ok(value) => value,
-            Err(_) => env::panic_str("unable to derive implicit account id"),
-        };
-
+        let implicit_account_id = implicit_account_id(key_bytes);
         let allowed = collect_destinations(&allowed_destinations, false);
         let required = storage_charge(&allowed);
         require!(
@@ -191,28 +219,93 @@ impl AccountPermissions {
             !self.account_positions.contains_key(&implicit_account_id),
             "implicit account already has a position"
         );
+
         let position_id = self.next_position_id;
         let Some(next_position_id) = position_id.checked_add(1) else {
             env::panic_str("position id overflow");
         };
-
-        self.account_positions
-            .insert(implicit_account_id.clone(), position_id);
-        let permission = PositionPermission {
+        let pending = PendingPosition {
             owner_id: env::predecessor_account_id(),
             authorized_caller,
             implicit_account_id,
             mpc_public_key,
             allowed_destinations: allowed,
         };
-
-        self.positions.insert(position_id, permission);
+        self.positions
+            .insert(position_id, PositionState::Pending(pending));
         self.next_position_id = next_position_id;
+
+        let derive_args = encode_json(
+            &DerivedPublicKeyArgs {
+                path: derivation_path(position_id),
+                predecessor: env::current_account_id(),
+                domain_id: MPC_DOMAIN_ID,
+            },
+            "failed to encode key derivation request",
+        );
+        let callback_args = encode_json(
+            &DerivedKeyCallbackArgs { position_id },
+            "failed to encode derivation callback",
+        );
+        Promise::new(self.mpc_signer.clone())
+            .function_call(
+                "derived_public_key".to_string(),
+                derive_args,
+                NearToken::from_yoctonear(0),
+                Gas::from_tgas(DERIVE_GAS_TGAS),
+            )
+            .then(Promise::new(env::current_account_id()).function_call(
+                DERIVED_KEY_CALLBACK_METHOD.to_string(),
+                callback_args,
+                NearToken::from_yoctonear(0),
+                Gas::from_tgas(DERIVE_CALLBACK_GAS_TGAS),
+            ))
+    }
+
+    #[private]
+    pub fn on_derived_key(
+        &mut self,
+        position_id: u64,
+        #[callback_result] derived_key: Result<PublicKey, PromiseError>,
+    ) -> u64 {
+        let state = self
+            .positions
+            .get(&position_id)
+            .cloned()
+            .unwrap_or_else(|| env::panic_str("position does not exist"));
+        let PositionState::Pending(pending) = state else {
+            env::panic_str("position is already active");
+        };
+        let Ok(derived_key) = derived_key else {
+            env::panic_str("MPC key derivation failed");
+        };
+        require!(
+            derived_key == pending.mpc_public_key,
+            "derived MPC key does not match the reserved position path"
+        );
+        require!(
+            !self
+                .account_positions
+                .contains_key(&pending.implicit_account_id),
+            "implicit account already has a position"
+        );
+        self.account_positions
+            .insert(pending.implicit_account_id.clone(), position_id);
+        self.positions.insert(
+            position_id,
+            PositionState::Active(PositionPermission {
+                owner_id: pending.owner_id,
+                authorized_caller: pending.authorized_caller,
+                implicit_account_id: pending.implicit_account_id,
+                mpc_public_key: pending.mpc_public_key,
+                allowed_destinations: pending.allowed_destinations,
+                next_nonce: 0,
+            }),
+        );
         position_id
     }
 
-    /// Owners may only remove destinations. Any attempt to expand the set,
-    /// replace the caller, or rotate the bound MPC key fails closed.
+    /// Owners may only remove destinations. Any attempt to expand the set fails closed.
     pub fn update_position_permissions(
         &mut self,
         position_id: u64,
@@ -225,25 +318,28 @@ impl AccountPermissions {
             env::predecessor_account_id() == permission.owner_id,
             "only the position owner may change permissions"
         );
-
         let replacement = collect_destinations(&allowed_destinations, true);
         require!(
             replacement.is_subset(&permission.allowed_destinations),
             "withdrawal permissions cannot expand"
         );
-
         if replacement != permission.allowed_destinations {
             permission.allowed_destinations = replacement;
-            self.positions.insert(position_id, permission.clone());
+            self.positions
+                .insert(position_id, PositionState::Active(permission.clone()));
         }
         permission
     }
 
     pub fn get_position(&self, position_id: u64) -> Option<PositionPermission> {
-        self.positions.get(&position_id).cloned()
+        self.position(position_id)
     }
 
-    /// Returns the NEP-413 hash this position would authorize at the current block timestamp.
+    pub fn next_position_id(&self) -> u64 {
+        self.next_position_id
+    }
+
+    /// Returns the next NEP-413 hash for this position at the current block.
     pub fn withdrawal_intent_hash(
         &self,
         position_id: u64,
@@ -254,29 +350,33 @@ impl AccountPermissions {
             .position(position_id)
             .unwrap_or_else(|| env::panic_str("position does not exist"));
         let deadline = deadline_for_block();
+        let nonce = nonce_for(
+            permission.implicit_account_id.as_str(),
+            &destination,
+            amount.0,
+            &deadline,
+            permission.next_nonce,
+        );
         let hash = intent_hash(
             permission.implicit_account_id.as_str(),
             &destination,
             amount.0,
             &deadline,
             self.intents_contract.as_str(),
+            nonce,
         )
         .0;
         hex::encode(hash)
     }
 
     /// Requests one MPC signature for a withdrawal to a pre-authorized destination.
-    ///
-    /// The contract never exposes its own account key. The MPC derivation path is
-    /// fixed from the position id, and the callback verifies the signature against
-    /// the Ed25519 key bound when the position was created.
     pub fn sign_withdrawal(
-        &self,
+        &mut self,
         position_id: u64,
         destination: WithdrawalDestination,
         amount: U128,
     ) -> Promise {
-        let permission = self
+        let mut permission = self
             .position(position_id)
             .unwrap_or_else(|| env::panic_str("position does not exist"));
         require!(
@@ -290,17 +390,33 @@ impl AccountPermissions {
         );
         require!(amount.0 > 0, "withdrawal amount must be greater than zero");
 
+        let sequence = permission.next_nonce;
+        let Some(next_nonce) = sequence.checked_add(1) else {
+            env::panic_str("withdrawal nonce overflow");
+        };
+        permission.next_nonce = next_nonce;
+        self.positions
+            .insert(position_id, PositionState::Active(permission.clone()));
+
         let deadline = deadline_for_block();
+        let nonce = nonce_for(
+            permission.implicit_account_id.as_str(),
+            &destination,
+            amount.0,
+            &deadline,
+            sequence,
+        );
         let (hash, _, _) = intent_hash(
             permission.implicit_account_id.as_str(),
             &destination,
             amount.0,
             &deadline,
             self.intents_contract.as_str(),
+            nonce,
         );
         let request = SignArgs {
             request: SignRequest {
-                payload: Payload::Eddsa(hash.to_vec()),
+                payload: Payload::Eddsa(hex::encode(hash)),
                 path: derivation_path(position_id),
                 domain_id: MPC_DOMAIN_ID,
             },
@@ -312,10 +428,10 @@ impl AccountPermissions {
                 destination,
                 amount,
                 deadline,
+                nonce,
             },
             "failed to encode MPC signature callback",
         );
-
         Promise::new(self.mpc_signer.clone())
             .function_call(
                 "sign".to_string(),
@@ -337,6 +453,7 @@ impl AccountPermissions {
         destination: WithdrawalDestination,
         amount: U128,
         deadline: String,
+        nonce: [u8; 32],
         response: SignatureResponse,
     ) -> SignedIntentPayload {
         let permission = self
@@ -346,13 +463,14 @@ impl AccountPermissions {
             permission.allowed_destinations.contains(&destination),
             "withdrawal destination is not authorized for this position"
         );
-
+        require!(amount.0 > 0, "withdrawal amount must be greater than zero");
         let (hash, message, nonce) = intent_hash(
             permission.implicit_account_id.as_str(),
             &destination,
             amount.0,
             &deadline,
             self.intents_contract.as_str(),
+            nonce,
         );
         let SignatureResponse::Ed25519 { signature } = response;
         let signature: [u8; 64] = match signature.try_into() {
@@ -371,7 +489,7 @@ impl AccountPermissions {
             payload: IntentPayload {
                 message,
                 nonce: BASE64.encode(nonce),
-                recipient: self.intents_contract.to_string(),
+                recipient: self.intents_contract.clone(),
                 callback_url: None,
             },
             public_key: format!("ed25519:{}", bs58::encode(&key_bytes).into_string()),
@@ -390,10 +508,14 @@ impl AccountPermissions {
         destination: WithdrawalDestination,
         amount: U128,
         deadline: String,
-        response: SignatureResponse,
+        nonce: [u8; 32],
+        #[callback_result] response: Result<SignatureResponse, PromiseError>,
     ) -> Promise {
+        let Ok(response) = response else {
+            env::panic_str("MPC signing failed");
+        };
         let signed =
-            self.verify_signed_intent(position_id, destination, amount, deadline, response);
+            self.verify_signed_intent(position_id, destination, amount, deadline, nonce, response);
         let args = encode_json(
             &ExecuteIntentsArgs {
                 signed: vec![signed],
@@ -409,7 +531,10 @@ impl AccountPermissions {
     }
 
     fn position(&self, position_id: u64) -> Option<PositionPermission> {
-        self.positions.get(&position_id).cloned()
+        match self.positions.get(&position_id) {
+            Some(PositionState::Active(permission)) => Some(permission.clone()),
+            Some(PositionState::Pending(_)) | None => None,
+        }
     }
 }
 
@@ -419,7 +544,7 @@ fn storage_charge(destinations: &BTreeSet<WithdrawalDestination>) -> NearToken {
         .fold(STORAGE_BASE_BYTES, |total, destination| {
             total.saturating_add(
                 STORAGE_DESTINATION_OVERHEAD
-                    .saturating_add(destination.token.len())
+                    .saturating_add(destination.token.as_str().len())
                     .saturating_add(destination.address.len()),
             )
         });
@@ -446,6 +571,13 @@ fn ed25519_key_bytes(public_key: &PublicKey) -> [u8; 32] {
     }
 }
 
+fn implicit_account_id(key_bytes: [u8; 32]) -> AccountId {
+    match hex::encode(key_bytes).parse() {
+        Ok(value) => value,
+        Err(_) => env::panic_str("unable to derive implicit account id"),
+    }
+}
+
 fn collect_destinations(
     destinations: &[WithdrawalDestination],
     allow_empty: bool,
@@ -458,7 +590,6 @@ fn collect_destinations(
         destinations.len() <= MAX_DESTINATIONS,
         "too many withdrawal destinations"
     );
-
     let mut allowed = BTreeSet::new();
     for destination in destinations {
         validate_destination(destination);
@@ -472,19 +603,8 @@ fn collect_destinations(
 
 fn validate_destination(destination: &WithdrawalDestination) {
     require!(
-        !destination.token.is_empty() && destination.token.len() <= MAX_PART_LEN,
-        "invalid withdrawal token"
-    );
-    require!(
-        !destination.address.is_empty() && destination.address.len() <= MAX_PART_LEN,
+        !destination.address.is_empty() && destination.address.len() <= MAX_ADDRESS_LEN,
         "invalid withdrawal address"
-    );
-    require!(
-        destination
-            .token
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic()),
-        "withdrawal token contains invalid characters"
     );
     require!(
         destination
@@ -503,12 +623,34 @@ fn deadline_for_block() -> String {
     iso8601_utc(env::block_timestamp_ms().saturating_add(SIGNATURE_DEADLINE_MS))
 }
 
+fn nonce_for(
+    signer_id: &str,
+    destination: &WithdrawalDestination,
+    amount: u128,
+    deadline: &str,
+    sequence: u64,
+) -> [u8; 32] {
+    let amount = amount.to_string();
+    digest_parts(
+        b"account-permissions/nonce",
+        &[
+            signer_id.as_bytes(),
+            deadline.as_bytes(),
+            destination.token.as_str().as_bytes(),
+            destination.address.as_bytes(),
+            amount.as_bytes(),
+            &sequence.to_le_bytes(),
+        ],
+    )
+}
+
 fn intent_hash(
     signer_id: &str,
     destination: &WithdrawalDestination,
     amount: u128,
     deadline: &str,
     recipient: &str,
+    nonce: [u8; 32],
 ) -> ([u8; 32], String, [u8; 32]) {
     let amount = amount.to_string();
     let intent = UnsignedIntent {
@@ -523,16 +665,6 @@ fn intent_hash(
     };
     let message = near_sdk::serde_json::to_string(&intent)
         .unwrap_or_else(|_| env::panic_str("failed to encode withdrawal intent"));
-    let nonce = digest_parts(
-        b"account-permissions/nonce",
-        &[
-            signer_id.as_bytes(),
-            deadline.as_bytes(),
-            destination.token.as_bytes(),
-            destination.address.as_bytes(),
-            amount.as_bytes(),
-        ],
-    );
     let hash = nep413_hash(&message, nonce, recipient);
     (hash, message, nonce)
 }
@@ -546,10 +678,7 @@ fn nep413_hash(message: &str, nonce: [u8; 32], recipient: &str) -> [u8; 32] {
     push_borsh_string(&mut encoded, recipient);
     encoded.push(0); // callback_url: Option<String>::None
 
-    let digest = Sha256::digest(&encoded);
-    let mut hash = [0_u8; 32];
-    hash.copy_from_slice(&digest);
-    hash
+    Sha256::digest(&encoded).into()
 }
 
 fn push_borsh_string(encoded: &mut Vec<u8>, value: &str) {
@@ -567,10 +696,7 @@ fn digest_parts(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part);
     }
-    let digest = hasher.finalize();
-    let mut output = [0_u8; 32];
-    output.copy_from_slice(&digest);
-    output
+    hasher.finalize().into()
 }
 
 fn encode_json<T: Serialize>(value: &T, error: &str) -> Vec<u8> {
@@ -580,6 +706,7 @@ fn encode_json<T: Serialize>(value: &T, error: &str) -> Vec<u8> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn iso8601_utc(timestamp_ms: u64) -> String {
     let seconds = timestamp_ms / 1_000;
     let milliseconds = timestamp_ms % 1_000;
