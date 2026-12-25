@@ -82,6 +82,7 @@ jobs:
               - '.config/nextest.toml'
               - 'justfile'
               - 'common/src/**'
+              - 'contract/account-permissions/Cargo.toml'
               - 'contract/account-permissions/src/**'
               - 'contract/account-permissions/tests/**'
               - 'contract/artifacts/Cargo.toml'
