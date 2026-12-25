@@ -40,6 +40,7 @@ impl Config {
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/inline/oracle/redstone/config.rs"]
 mod tests;
 
 pub const DATA_STALENESS: TimestampMillis = TimestampMillis::from_millis(30 * 60 * 60 * 1000);
