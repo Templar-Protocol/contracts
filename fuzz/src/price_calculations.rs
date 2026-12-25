@@ -111,7 +111,7 @@ mod tests {
         let direct = &numerator / (&scale * 100_000_u64);
         let nested = &intermediate / 100_000_u64;
 
-        // These two remainders exercise the actual mul_pow10 and Div rounding steps.
+        // These two remainders exercise the same truncation boundaries as mul_pow10 and Div.
         assert_ne!(numerator % scale, BigUint::default());
         assert_ne!(&intermediate % 100_000_u64, BigUint::default());
         assert_eq!(nested, direct, "nested integer floors compose");
@@ -124,6 +124,45 @@ mod tests {
             quantized_ratio(1, -26, 100_000).as_repr(),
             [0x0000_0000_0207_3acc, 0, 0, 0, 0, 0, 0, 0,],
             "independently calculated final quotient for the real extreme pair"
+        );
+
+        // Carry boundary at g=-26: the pow10 remainder exceeds half the scale
+        // and the intermediate modulo 3 equals 2, so rounding the intermediate
+        // up by one representation unit changes the quotient. Exact equality
+        // catches that 1-ULP rounding error; an <= QUANTUM check would absorb it.
+        let numerator = BigUint::from(100_006_u32) << FRACTIONAL_BITS;
+        let scale = BigUint::from(10_u8).pow(26_u32);
+        let intermediate = &numerator / &scale;
+        assert!((&numerator % &scale) > (&scale / 2_u8));
+        assert_eq!(&intermediate % 3_u8, BigUint::from(2_u8));
+        assert_eq!(intermediate.to_u64_digits(), vec![0x04b8_ff94_343a_56f7]);
+
+        let collateral = pyth::Price {
+            price: I64(100_000),
+            conf: U64(99_997),
+            expo: -4,
+            publish_time: PythTimestamp::from_secs(0),
+        };
+        let borrow = pyth::Price {
+            price: I64(100_006),
+            conf: U64(0),
+            expo: -12,
+            publish_time: PythTimestamp::from_secs(0),
+        };
+        let pair = PricePair::new(&collateral, 0, &borrow, 18).expect("valid prices");
+        let actual = <PricePair as Convert<BorrowAsset, CollateralAsset>>::convert(
+            &pair,
+            BorrowAssetAmount::new(1),
+        );
+        let expected = quantized_ratio(100_006, -26, 3);
+        assert_eq!(
+            expected.as_repr(),
+            [0x0192_ffdc_1168_c7a7, 0, 0, 0, 0, 0, 0, 0],
+            "independently calculated raw limbs at the carry boundary"
+        );
+        assert_eq!(
+            actual, expected,
+            "production conversion matches exact floor"
         );
     }
 
