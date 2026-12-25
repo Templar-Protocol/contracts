@@ -536,6 +536,477 @@ async fn requires_network_plans_the_deploy_script_in_order() {
         );
     }
 }
+
+/// Offline end-to-end verification of `tmplrmgr market plan` on a checked-in
+/// proxy spec with NEP-141 borrow and collateral assets: the seven base proxy
+/// deployment steps plus one automatic `storage_deposit` per unregistered
+/// NEP-141 asset.
+mod proxy_plan_storage {
+    use std::net::SocketAddr;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use base64::Engine as _;
+    use clap::Parser as _;
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use crate::cli::{Cli, Command};
+    use crate::commands::market::MarketNs;
+    use crate::spec::check::Status;
+    use crate::spec::plan::{PlanArgs, PlanFile};
+
+    use super::public_key;
+
+    const ZERO_HASH: &str = "11111111111111111111111111111111";
+    const STORAGE_MIN: &str = "1250000000000000000000";
+    const MARKET_ID: &str = "stnear-usdt.v1.tmplr.near";
+    const BORROW_ASSET: &str = "usdt.tether-token.near";
+    const COLLATERAL_ASSET: &str = "meta-pool.near";
+
+    struct TempFile(PathBuf);
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_market_plan_includes_seven_base_steps_plus_nep141_storage_deposits() {
+        let (addr, server) = spawn_mock_rpc().await;
+        let rpc_url = format!("http://{addr}");
+        let spec_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deployments/v1/stnear-usdt.toml");
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let plan_file = TempFile(std::env::temp_dir().join(format!(
+            "tmplrmgr-proxy-storage-plan-{}-{unique:x}.json",
+            std::process::id(),
+        )));
+
+        let mut cli = Cli::try_parse_from([
+            "tmplrmgr",
+            "--network",
+            "mainnet",
+            "--rpc-url",
+            &rpc_url,
+            "-q",
+            "market",
+            "plan",
+            spec_path.to_str().expect("UTF-8 spec path"),
+            "--out",
+            plan_file.0.to_str().expect("UTF-8 plan path"),
+            "--signer-id",
+            "tmplr.near",
+            "--public-key",
+            &public_key().0.to_string(),
+            "--skip-abi-check",
+        ])
+        .expect("market plan should parse");
+        if let Command::Market {
+            command: MarketNs::Plan(args),
+        } = &mut cli.command
+        {
+            args.prices.lazer.pyth_lazer_api_key = None;
+        }
+
+        let ctx = crate::context::build_context(&cli).expect("build cli context");
+        crate::dispatch::dispatch(ctx, cli.command)
+            .await
+            .expect("spec-driven proxy market plan should succeed");
+        server.abort();
+
+        let plan: PlanFile =
+            serde_json::from_slice(&std::fs::read(&plan_file.0).expect("read written plan"))
+                .expect("parse written plan");
+
+        assert!(
+            plan.checks
+                .iter()
+                .all(|check| matches!(check.status, Status::Passed { .. } | Status::Skipped { .. })),
+            "expected preflight failures or warnings; intentional skipped checks are allowed: {:#?}",
+            plan.checks
+        );
+        assert_proxy_plan_steps(&plan);
+    }
+
+    fn assert_proxy_plan_steps(plan: &PlanFile) {
+        let sequence: Vec<_> = plan
+            .steps
+            .iter()
+            .map(|step| {
+                let [call] = step.function_calls.as_slice() else {
+                    panic!("expected one function call for `{}`", step.label);
+                };
+                (
+                    step.receiver_id.as_str(),
+                    call.method_name.as_str(),
+                    step.label.as_str(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            sequence,
+            vec![
+                (
+                    "v1.tmplr.near",
+                    "deploy",
+                    "deploy governance proxy-gov-stnear-usdt.v1.tmplr.near",
+                ),
+                (
+                    "v1.tmplr.near",
+                    "deploy",
+                    "deploy proxy oracle proxy-oracle-stnear-usdt.v1.tmplr.near, owned by governance",
+                ),
+                (
+                    "proxy-gov-stnear-usdt.v1.tmplr.near",
+                    "create_proposal",
+                    "propose collateral proxy (proposal 0)",
+                ),
+                (
+                    "proxy-gov-stnear-usdt.v1.tmplr.near",
+                    "execute_proposal",
+                    "execute collateral proxy proposal 0",
+                ),
+                (
+                    "proxy-gov-stnear-usdt.v1.tmplr.near",
+                    "create_proposal",
+                    "propose borrow proxy (proposal 1)",
+                ),
+                (
+                    "proxy-gov-stnear-usdt.v1.tmplr.near",
+                    "execute_proposal",
+                    "execute borrow proxy proposal 1",
+                ),
+                (
+                    "v1.tmplr.near",
+                    "deploy",
+                    "deploy market stnear-usdt.v1.tmplr.near (1/3)",
+                ),
+                (
+                    BORROW_ASSET,
+                    "storage_deposit",
+                    "deploy market stnear-usdt.v1.tmplr.near (2/3)",
+                ),
+                (
+                    COLLATERAL_ASSET,
+                    "storage_deposit",
+                    "deploy market stnear-usdt.v1.tmplr.near (3/3)",
+                ),
+            ],
+            "proxy market plan must emit the 7 base steps plus 2 NEP-141 storage deposits",
+        );
+
+        let expected_deposit = STORAGE_MIN.parse::<u128>().unwrap();
+        for (step, token) in plan.steps[7..].iter().zip([BORROW_ASSET, COLLATERAL_ASSET]) {
+            assert_eq!(step.signer_id.as_str(), "tmplr.near");
+            assert_eq!(step.receiver_id.as_str(), token);
+            let [call] = step.function_calls.as_slice() else {
+                panic!("expected one storage_deposit call for {token}");
+            };
+            assert_eq!(call.method_name, "storage_deposit");
+            assert_eq!(
+                call.args,
+                PlanArgs::Json(json!({
+                    "account_id": MARKET_ID,
+                    "registration_only": true,
+                }))
+            );
+            assert_eq!(call.deposit.as_yoctonear(), expected_deposit);
+        }
+
+        let targets: Vec<_> = crate::dispatch::plan::planned_targets(&plan.steps)
+            .expect("derive planned targets")
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                "proxy-gov-stnear-usdt.v1.tmplr.near",
+                "proxy-oracle-stnear-usdt.v1.tmplr.near",
+                MARKET_ID,
+            ]
+        );
+    }
+
+    async fn spawn_mock_rpc() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    if let Some(body) = read_http_body(&mut stream).await {
+                        let rpc: Value = serde_json::from_slice(&body).unwrap();
+                        let reply = serde_json::to_vec(&mock_rpc_reply(&rpc)).unwrap();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            reply.len(),
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&reply).await;
+                    }
+                });
+            }
+        });
+        (addr, server)
+    }
+
+    async fn read_http_body(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let count = stream.read(&mut chunk).await.ok()?;
+            if count == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..count]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = std::str::from_utf8(&buf[..header_end]).ok()?;
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let count = stream.read(&mut chunk).await.ok()?;
+            if count == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..count]);
+        }
+        Some(buf[header_end..header_end + content_length].to_vec())
+    }
+
+    fn mock_rpc_reply(rpc: &Value) -> Value {
+        let id = &rpc["id"];
+        match rpc["method"].as_str().unwrap() {
+            "EXPERIMENTAL_protocol_config" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": protocol_config_result(),
+            }),
+            "block" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": block_result(),
+            }),
+            "query" => query_reply(id, &rpc["params"]),
+            other => panic!("unexpected JSON-RPC method: {other}"),
+        }
+    }
+
+    fn query_reply(id: &Value, params: &Value) -> Value {
+        match params["request_type"].as_str().unwrap() {
+            "view_account" => {
+                let account_id = params["account_id"].as_str().unwrap();
+                let is_deploy_target = matches!(
+                    account_id,
+                    "proxy-gov-stnear-usdt.v1.tmplr.near"
+                        | "proxy-oracle-stnear-usdt.v1.tmplr.near"
+                        | MARKET_ID
+                );
+                if is_deploy_target {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": "Server error",
+                            "data": "UNKNOWN_ACCOUNT",
+                            "name": "HANDLER_ERROR",
+                            "cause": {
+                                "name": "UNKNOWN_ACCOUNT",
+                                "info": {
+                                    "requested_account_id": account_id,
+                                    "block_height": 1,
+                                    "block_hash": ZERO_HASH,
+                                }
+                            }
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "amount": "100000000000000000000000000",
+                            "locked": "0",
+                            "code_hash": ZERO_HASH,
+                            "storage_usage": 1000,
+                            "storage_paid_at": 0,
+                            "block_height": 1,
+                            "block_hash": ZERO_HASH,
+                        }
+                    })
+                }
+            }
+            "call_function" => {
+                let account_id = params["account_id"].as_str().unwrap();
+                let method = params["method_name"].as_str().unwrap();
+                let value = call_function_value(account_id, method, params["args_base64"].as_str());
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "block_hash": ZERO_HASH,
+                        "block_height": 1,
+                        "logs": [],
+                        "result": serde_json::to_vec(&value).unwrap(),
+                    }
+                })
+            }
+            other => panic!("unexpected query request_type: {other}"),
+        }
+    }
+
+    fn call_function_value(account_id: &str, method: &str, args_base64: Option<&str>) -> Value {
+        match method {
+            "ft_metadata" => {
+                let decimals = match account_id {
+                    COLLATERAL_ASSET => 24,
+                    BORROW_ASSET => 6,
+                    other => panic!("unexpected ft_metadata account: {other}"),
+                };
+                json!({
+                    "spec": "ft-1.0.0",
+                    "name": account_id,
+                    "symbol": "TOK",
+                    "decimals": decimals,
+                })
+            }
+            "get_version" => json!({
+                "code_hash": ZERO_HASH,
+                "availability": "Global",
+            }),
+            "get_registry_entry" => Value::Null,
+            "list_ema_prices_unsafe" => pyth_prices_value(),
+            "get_st_near_price" => json!("1200000000000000000000000"),
+            "storage_balance_bounds" => {
+                assert!(
+                    matches!(account_id, BORROW_ASSET | COLLATERAL_ASSET),
+                    "unexpected storage_balance_bounds account: {account_id}"
+                );
+                json!({ "min": STORAGE_MIN, "max": null })
+            }
+            "storage_balance_of" => {
+                assert!(
+                    matches!(account_id, BORROW_ASSET | COLLATERAL_ASSET),
+                    "unexpected storage_balance_of account: {account_id}"
+                );
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(args_base64.unwrap())
+                    .unwrap();
+                let args: Value = serde_json::from_slice(&decoded).unwrap();
+                assert_eq!(args["account_id"], MARKET_ID);
+                Value::Null
+            }
+            other => panic!("unexpected view method `{other}` on `{account_id}`"),
+        }
+    }
+
+    fn pyth_prices_value() -> Value {
+        let now_s = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let price = json!({
+            "price": "100000000",
+            "conf": "1000",
+            "expo": -8,
+            "publish_time": now_s,
+        });
+        json!({
+            "c415de8d2eba7db216527dff4b60e8f3a5311c740dadb233e13e12547e226750": price,
+            "2b89b9dc8fdf9f34709a5b106b472f0f39bb6ca9ce04b0fd7f2e971688e2e53b": price,
+        })
+    }
+
+    fn protocol_config_result() -> Value {
+        json!({
+            "protocol_version": 85,
+            "runtime_config": {
+                "transaction_costs": {
+                    "storage_usage_config": {
+                        "num_bytes_account": 100,
+                        "num_extra_bytes_record": 40,
+                    }
+                },
+                "wasm_config": {
+                    "limit_config": {
+                        "max_transaction_size": 1_572_864,
+                        "max_total_prepaid_gas": "300000000000000",
+                        "max_length_storage_key": 2048,
+                        "max_length_storage_value": 4_194_304,
+                    }
+                }
+            }
+        })
+    }
+
+    fn block_result() -> Value {
+        let now_ns = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        let signature = near_crypto::SecretKey::from_seed(
+            near_crypto::KeyType::ED25519,
+            "proxy-market-plan-storage-test",
+        )
+        .sign(ZERO_HASH.as_bytes());
+        json!({
+            "author": "test.near",
+            "chunks": [],
+            "header": {
+                "approvals": [],
+                "challenges_result": [],
+                "chunk_mask": [],
+                "validator_proposals": [],
+                "block_merkle_root": ZERO_HASH,
+                "challenges_root": ZERO_HASH,
+                "chunk_headers_root": ZERO_HASH,
+                "chunk_receipts_root": ZERO_HASH,
+                "chunk_tx_root": ZERO_HASH,
+                "epoch_id": ZERO_HASH,
+                "last_ds_final_block": ZERO_HASH,
+                "last_final_block": ZERO_HASH,
+                "next_bp_hash": ZERO_HASH,
+                "next_epoch_id": ZERO_HASH,
+                "outcome_root": ZERO_HASH,
+                "prev_hash": ZERO_HASH,
+                "prev_state_root": ZERO_HASH,
+                "random_value": ZERO_HASH,
+                "chunks_included": 0,
+                "gas_price": "100000000",
+                "total_supply": "0",
+                "hash": ZERO_HASH,
+                "height": 1,
+                "latest_protocol_version": 85,
+                "timestamp": now_ns,
+                "timestamp_nanosec": now_ns.to_string(),
+                "signature": &signature,
+            }
+        })
+    }
+}
 /// Journal reconciliation (ENG-546). All offline: the journal keys on the plan's
 /// own per-step digests, so nothing here needs a chain.
 mod journal {
