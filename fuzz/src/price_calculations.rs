@@ -17,10 +17,13 @@ pub const QUANTUM: Decimal = Decimal::from_repr([1, 0, 0, 0, 0, 0, 0, 0]);
 /// `floor(floor(x / a) / b) = floor(x / (a*b))`, so both paths yield one floor of
 /// `nS * 10^g / d`, which this function evaluates independently with `BigUint`.
 ///
-/// The target's coefficients stay below `2^31` and `|g| <= 26`, so the positive
-/// scaled numerator occupies at most 246 bits; its full 128-bit division shift
-/// occupies at most 374 bits. That leaves `ratio`'s exact leading-zero division
-/// path, outside its coarse power-of-two fallback. One `QUANTUM` around this
+/// The target's coefficients stay below `2^31` and `|g| <= 26`. Positive scaling
+/// cannot overflow and negative scaling cannot reach zero (`S >= 10^26`), so
+/// `ratio` always reaches its Decimal division instead of the coarse fallback.
+/// The positive scaled numerator occupies at most 246 bits. `Div` computes
+/// `self.repr.leading_zeros().min(128)`, so this bound permits the full 128-bit
+/// numerator shift (at most 374 bits), leaves `sh == 0`, and performs no coarse
+/// power-of-two shift on either division operand. One `QUANTUM` around this
 /// exact floor preserves legitimate fixed-point tolerance without consulting
 /// either observed conversion result.
 pub fn quantized_ratio(numerator: u64, exponent: i32, denominator: u64) -> Decimal {
@@ -98,5 +101,50 @@ mod tests {
             !accepts(QUANTUM, expected_back),
             "a reverse conversion collapsed to one representation unit must fail"
         );
+    }
+
+    #[test]
+    fn maximum_shift_with_a_nonzero_remainder_matches_independent_raw_limbs() {
+        let collateral = pyth::Price {
+            price: I64(1_000_099_999),
+            conf: U64(1_000_099_996),
+            expo: -12,
+            publish_time: PythTimestamp::from_secs(0),
+        };
+        let borrow = pyth::Price {
+            price: I64(1_000_099_999),
+            conf: U64(1_000_099_998),
+            expo: -4,
+            publish_time: PythTimestamp::from_secs(0),
+        };
+        let pair = PricePair::new(&collateral, 18, &borrow, 0).expect("valid prices");
+        let actual = <PricePair as Convert<BorrowAsset, CollateralAsset>>::convert(
+            &pair,
+            BorrowAssetAmount::new(1),
+        );
+
+        let numerator = 2_000_199_997_u64;
+        let scaled =
+            (BigUint::from(numerator) << FRACTIONAL_BITS) * BigUint::from(10_u8).pow(26_u32);
+        assert!(scaled.bits() <= 246);
+        assert!(scaled.bits() + 128 <= 512);
+        assert_ne!(scaled % 3_u8, BigUint::default(), "nonzero remainder");
+
+        let expected = quantized_ratio(numerator, 26, 3);
+        assert_eq!(
+            expected.as_repr(),
+            [
+                0x5555_5555_5555_5555,
+                0x5555_5555_5555_5555,
+                0x15f3_2fe1_7155_5555,
+                0x000c_d73f_c6b0_e69b,
+                0,
+                0,
+                0,
+                0,
+            ],
+            "independent exact-integer calculation, little-endian 64-bit limbs"
+        );
+        assert!(actual.abs_diff(expected) <= QUANTUM);
     }
 }
