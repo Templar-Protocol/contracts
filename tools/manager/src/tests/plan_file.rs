@@ -628,7 +628,7 @@ mod proxy_plan_storage {
             plan.checks
                 .iter()
                 .all(|check| matches!(check.status, Status::Passed { .. } | Status::Skipped { .. })),
-            "expected preflight failures or warnings; intentional skipped checks are allowed: {:#?}",
+            "expected no preflight failures or warnings; intentional skipped checks are allowed: {:#?}",
             plan.checks
         );
         assert_proxy_plan_steps(&plan);
