@@ -508,7 +508,7 @@ async fn requires_sandbox_mpc_proposal_is_relayed_end_to_end(
     let installed = client
         .read(account::GetAccessKey {
             account_id: f.controlled.0.clone(),
-            public_key: mpc_key.into(),
+            public_key: mpc_key.clone().into(),
         })
         .await?;
     assert_eq!(
@@ -516,8 +516,11 @@ async fn requires_sandbox_mpc_proposal_is_relayed_end_to_end(
         account::AccessKeyPermission::FullAccess
     );
     // Derivation, not lookup: another caller or path is another key.
-    assert_ne!(f.derived_key(&f.dao, "other").await?, mpc_key);
-    assert_ne!(f.derived_key(&f.proposer.0, &default_path).await?, mpc_key);
+    assert_ne!(&f.derived_key(&f.dao, "other").await?, &mpc_key);
+    assert_ne!(
+        &f.derived_key(&f.proposer.0, &default_path).await?,
+        &mpc_key
+    );
 
     // The plain key commands, on the same account, with a function-call key.
     let restricted_key = near_api::signer::generate_secret_key()?.public_key();
@@ -540,7 +543,7 @@ async fn requires_sandbox_mpc_proposal_is_relayed_end_to_end(
         client
             .read(account::GetAccessKey {
                 account_id: f.controlled.0.clone(),
-                public_key: restricted_key.into(),
+                public_key: restricted_key.clone().into(),
             })
             .await?
             .permission,
@@ -558,7 +561,7 @@ async fn requires_sandbox_mpc_proposal_is_relayed_end_to_end(
     let deleted = client
         .read(account::GetAccessKey {
             account_id: f.controlled.0.clone(),
-            public_key: restricted_key.into(),
+            public_key: restricted_key.clone().into(),
         })
         .await
         .expect_err("the key is gone");

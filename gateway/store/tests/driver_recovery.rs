@@ -184,7 +184,7 @@ impl SignTransaction for FakeSigner {
         let public_key = lease.public_key();
         let nonce = {
             let mut nonces = self.nonces.lock().unwrap();
-            let next = nonces.entry(public_key).or_default();
+            let next = nonces.entry(public_key.clone()).or_default();
             *next += 1;
             *next
         };
@@ -285,7 +285,7 @@ struct BroadcastLog {
 impl BroadcastLog {
     fn enter(&self, public_key: PublicKey, nonce: u64) {
         let mut state = self.state.lock().unwrap();
-        state.order.push((public_key, nonce));
+        state.order.push((public_key.clone(), nonce));
 
         let per_key = state.active.entry(public_key).or_default();
         *per_key += 1;
@@ -302,13 +302,13 @@ impl BroadcastLog {
         state.active_total -= 1;
     }
 
-    fn nonces_for(&self, public_key: PublicKey) -> Vec<u64> {
+    fn nonces_for(&self, public_key: &PublicKey) -> Vec<u64> {
         self.state
             .lock()
             .unwrap()
             .order
             .iter()
-            .filter(|(key, _)| *key == public_key)
+            .filter(|(key, _)| key == public_key)
             .map(|(_, nonce)| *nonce)
             .collect()
     }
@@ -338,7 +338,8 @@ impl ExecuteOperation for BroadcastExecutor {
         signed: SignedTransaction,
     ) -> GatewayResult<Option<StepOutcome>> {
         let public_key = signed.transaction.public_key();
-        self.log.enter(public_key, signed.transaction.nonce());
+        self.log
+            .enter(public_key.clone(), signed.transaction.nonce());
         sleep(self.broadcast_delay).await;
         self.log.exit(public_key);
         Ok(Some(step_outcome(true)))
@@ -1128,7 +1129,7 @@ async fn concurrent_writers_on_one_key_broadcast_in_nonce_order() {
         1,
         "one access key must never broadcast concurrently"
     );
-    assert_ascending(&log.nonces_for(pool_public_key(0)));
+    assert_ascending(&log.nonces_for(&pool_public_key(0)));
 }
 
 /// Pooling stays a throughput multiplier: separate keys run in parallel, each
@@ -1155,7 +1156,7 @@ async fn pooled_keys_broadcast_in_parallel() {
         "pooled keys must broadcast in parallel"
     );
     for index in 0..KEYS {
-        assert_ascending(&log.nonces_for(pool_public_key(index)));
+        assert_ascending(&log.nonces_for(&pool_public_key(index)));
     }
 }
 
@@ -1182,7 +1183,7 @@ async fn prepared_step_is_re_signed_without_waiting_on_its_original_key() {
         true,
         Some(CurrentStep::Prepared {
             transaction: sample_transaction(),
-            signed_transaction: Box::new(dummy_signed_transaction(signing_key, 42)),
+            signed_transaction: Box::new(dummy_signed_transaction(signing_key.clone(), 42)),
             tx_hash: CryptoHash(NearCryptoHash::default()),
         }),
         vec![],
@@ -1197,9 +1198,9 @@ async fn prepared_step_is_re_signed_without_waiting_on_its_original_key() {
         .unwrap();
 
     assert_eq!(result.status(), OperationStatus::Succeeded);
-    assert_eq!(log.nonces_for(pool_public_key(0)), vec![1]);
+    assert_eq!(log.nonces_for(&pool_public_key(0)), vec![1]);
     assert!(
-        log.nonces_for(signing_key).is_empty(),
+        log.nonces_for(&signing_key).is_empty(),
         "the stored nonce must never reach the network"
     );
 }
@@ -1226,7 +1227,7 @@ async fn prepared_step_signed_with_a_retired_key_is_re_signed_on_a_current_one()
         true,
         Some(CurrentStep::Prepared {
             transaction: sample_transaction(),
-            signed_transaction: Box::new(dummy_signed_transaction(retired_key, 42)),
+            signed_transaction: Box::new(dummy_signed_transaction(retired_key.clone(), 42)),
             tx_hash: CryptoHash(NearCryptoHash::default()),
         }),
         vec![],
@@ -1240,9 +1241,9 @@ async fn prepared_step_signed_with_a_retired_key_is_re_signed_on_a_current_one()
         .unwrap();
 
     assert_eq!(result.status(), OperationStatus::Succeeded);
-    assert_eq!(log.nonces_for(pool_public_key(0)), vec![1]);
+    assert_eq!(log.nonces_for(&pool_public_key(0)), vec![1]);
     assert!(
-        log.nonces_for(retired_key).is_empty(),
+        log.nonces_for(&retired_key).is_empty(),
         "the retired key's stored signature must never reach the network"
     );
 }

@@ -33,7 +33,7 @@ impl KeySlot {
     async fn lease(&self, account_id: ManagedAccountId) -> SigningKeyLease {
         SigningKeyLease {
             account_id,
-            public_key: self.public_key,
+            public_key: self.public_key.clone(),
             signer: Arc::clone(&self.signer).lock_owned().await,
         }
     }
@@ -165,7 +165,7 @@ impl SigningKeyLease {
 
     #[must_use]
     pub fn public_key(&self) -> PublicKey {
-        self.public_key
+        self.public_key.clone()
     }
 
     /// Allocate this key's next nonce and sign under it. The signature is not
@@ -185,12 +185,16 @@ impl SigningKeyLease {
 
         let (nonce, block_hash, _) = self
             .signer
-            .fetch_tx_nonce(transaction.signer_id.clone(), self.public_key, network)
+            .fetch_tx_nonce(
+                transaction.signer_id.clone(),
+                self.public_key.clone(),
+                network,
+            )
             .await
             .map_err(|error| GatewayError::NearTransaction(error.to_string()))?;
 
         self.signer
-            .sign(transaction, self.public_key, nonce, block_hash)
+            .sign(transaction, self.public_key.clone(), nonce, block_hash)
             .await
             .map_err(|error| GatewayError::NearTransaction(error.to_string()))
     }

@@ -1221,7 +1221,7 @@ async fn create_tenant_root(
         };
         let result = Account::create_account(account_id.clone())
             .fund_myself(funder_id.clone(), NearToken::from_near(5_000))
-            .with_public_key(public_key)
+            .with_public_key(public_key.clone())
             .with_signer(signer)
             .send_to(network)
             .await;

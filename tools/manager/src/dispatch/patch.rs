@@ -102,7 +102,7 @@ pub(super) async fn apply(ctx: CliContext, args: Apply) -> anyhow::Result<()> {
     );
     let public_key = authorization.public_key()?;
     anyhow::ensure!(
-        public_key == templar_gateway_types::primitive::PublicKey::from(plan.public_key),
+        public_key == templar_gateway_types::primitive::PublicKey::from(plan.public_key.clone()),
         "patch plan was reviewed for a different signing public key"
     );
     anyhow::ensure!(
@@ -119,7 +119,7 @@ pub(super) async fn apply(ctx: CliContext, args: Apply) -> anyhow::Result<()> {
             &plan.source_path,
             plan.spec.clone(),
             plan.signer_id.clone(),
-            plan.public_key,
+            plan.public_key.clone(),
             args.allow_unguarded,
             Some(&plan.restore),
             &mut reporter,
@@ -490,7 +490,7 @@ pub(super) async fn build(
             ),
         ),
     ));
-    let wire_size = signed_transaction_wire_size(&signer_id, public_key, &batch)?;
+    let wire_size = signed_transaction_wire_size(&signer_id, public_key.clone(), &batch)?;
     reporter.record(Check::new(
         "patch.tx_size",
         status(
@@ -524,7 +524,7 @@ pub(super) async fn build(
             spec,
             resolved,
             signer_id,
-            public_key,
+            public_key: public_key.clone(),
             patch_wasm_sha256,
             target_code_hash,
             state_digest,
@@ -720,9 +720,10 @@ fn signed_transaction_wire_size(
         .map(Action::try_from)
         .collect::<Result<Vec<_>, _>>()
         .context("convert patch actions")?;
-    let signature_len = match public_key {
+    let signature_len = match &public_key {
         PublicKey::ED25519(_) => 64,
-        PublicKey::SECP256K1(_) => 65,
+        PublicKey::SECP256K1(_) => near_api::types::crypto::SECP256K1_SIGNATURE_LENGTH,
+        PublicKey::MLDSA65(_) => near_api::types::crypto::ML_DSA_65_SIGNATURE_LENGTH,
     };
     let signature =
         near_api::types::Signature::from_parts(public_key.key_type(), &vec![0; signature_len])
@@ -824,6 +825,40 @@ mod tests {
         let secret: SecretKey = "secp256k1:11111111111111111111111111111112"
             .parse()
             .unwrap();
+        let signer = Signer::from_secret_key(secret.clone()).unwrap();
+        let signer_id: AccountId = "signer.near".parse().unwrap();
+        let batch = batch();
+        let actions = batch
+            .actions
+            .iter()
+            .cloned()
+            .map(near_api::types::transaction::actions::Action::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let signed_transaction = signer
+            .sign(
+                PrepopulateTransaction {
+                    signer_id: signer_id.clone(),
+                    receiver_id: batch.receiver_id.clone(),
+                    actions,
+                },
+                secret.public_key(),
+                0,
+                near_api::types::CryptoHash([0; 32]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            signed_transaction_wire_size(&signer_id, secret.public_key(), &batch).unwrap(),
+            borsh::to_vec(&signed_transaction).unwrap().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_wire_size_matches_real_ml_dsa_65_transaction() {
+        use near_api::types::crypto::secret_key::MlDsa65SecretKey;
+
+        let secret = SecretKey::MLDSA65(MlDsa65SecretKey::from_seed(&[42; 32]));
         let signer = Signer::from_secret_key(secret.clone()).unwrap();
         let signer_id: AccountId = "signer.near".parse().unwrap();
         let batch = batch();

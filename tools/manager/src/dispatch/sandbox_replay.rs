@@ -36,6 +36,9 @@ pub(super) async fn setup_account(
     let key_type = match signing_key.map(near_api::types::PublicKey::key_type) {
         Some(near_api::types::crypto::KeyType::SECP256K1) => KeyType::SECP256K1,
         Some(near_api::types::crypto::KeyType::ED25519) | None => KeyType::ED25519,
+        Some(near_api::types::crypto::KeyType::MLDSA65) => {
+            anyhow::bail!("sandbox replay does not support ML-DSA-65 signing keys yet")
+        }
     };
     let secret_key = random_secret_key(key_type)?;
     let replacement_key: near_crypto::PublicKey = secret_key
