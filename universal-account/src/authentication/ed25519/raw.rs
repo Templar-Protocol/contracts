@@ -18,6 +18,9 @@ impl<T> Key<Message<T>> for VerifyKey {
         &self,
         mws: &super::MessageWithSignature<Message<T>>,
     ) -> Result<(), super::CheckSignatureError> {
+        if self.0.is_small_order() {
+            return Err(super::CheckSignatureError::InvalidSignature);
+        }
         let preimage = mws.message.preimage_for_signing();
         env::ed25519_verify(&mws.signature, &preimage, &self.0)
             .then_some(())
@@ -137,5 +140,96 @@ mod tests {
         };
 
         key.verify_signature(mws).unwrap();
+    }
+
+    #[rstest]
+    #[case::identity([
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ])]
+    #[case::identity_sign_flipped([
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x80,
+    ])]
+    #[case::identity_non_canonical([
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ])]
+    #[test]
+    fn rejects_weak_identity_key_forged_signature(#[case] weak_key: [u8; 32]) {
+        let message = Message::from_parsed(Payload::new(
+            PayloadExecutionParameters::builder(NEAR_TESTNET_CHAIN_ID)
+                .with_key_parameters(KeyParameters {
+                    block_height: U64(12345),
+                    index: U64(0),
+                    nonce: U64(1),
+                })
+                .verifying_contract(AccountId::from_str("account.near").unwrap())
+                .build_salt(),
+            "Forged payload",
+        ));
+
+        // R = identity ([1, 0, ...]), s = 0 satisfies [s]B - [k]A == R for any message when A = identity.
+        let mut forged_sig = [0u8; 64];
+        forged_sig[0] = 1;
+
+        // Prove the underlying host verifier accepts this forged signature without our guard.
+        assert!(env::ed25519_verify(
+            &forged_sig,
+            message.preimage_for_signing(),
+            &weak_key,
+        ));
+
+        let mws = MessageWithSignature {
+            message,
+            signature: forged_sig.into(),
+            auxiliary: (),
+        };
+
+        let key = VerifyKey(weak_key.into());
+        assert_eq!(
+            key.verify_signature(mws).err(),
+            Some(super::super::CheckSignatureError::InvalidSignature),
+        );
+    }
+
+    #[test]
+    fn rejects_all_zero_order_four_key() {
+        let weak_key = [0u8; 32];
+        let mut forged_sig = [0u8; 64];
+        forged_sig[0] = 1; // R = identity, s = 0
+
+        // Find a message where k ≡ 0 (mod 4) so [0]B - [k]A == identity == R under host verify.
+        let forged_message = (0u64..1024)
+            .find_map(|nonce| {
+                let message = Message::from_parsed(Payload::new(
+                    PayloadExecutionParameters::builder(NEAR_TESTNET_CHAIN_ID)
+                        .with_key_parameters(KeyParameters {
+                            block_height: U64(12345),
+                            index: U64(0),
+                            nonce: U64(nonce),
+                        })
+                        .verifying_contract(AccountId::from_str("account.near").unwrap())
+                        .build_salt(),
+                    "Forged payload",
+                ));
+                env::ed25519_verify(&forged_sig, message.preimage_for_signing(), &weak_key)
+                    .then_some(message)
+            })
+            .expect("expected a forged signature to verify under host ed25519_verify for [0; 32]");
+
+        let mws = MessageWithSignature {
+            message: forged_message,
+            signature: forged_sig.into(),
+            auxiliary: (),
+        };
+        let key = VerifyKey(weak_key.into());
+        assert_eq!(
+            key.verify_signature(mws).err(),
+            Some(super::super::CheckSignatureError::InvalidSignature),
+        );
     }
 }

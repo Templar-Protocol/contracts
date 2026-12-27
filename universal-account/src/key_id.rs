@@ -17,6 +17,19 @@ pub enum KeyId {
     Eip191(eip191::VerifyKey),
 }
 
+impl KeyId {
+    /// Returns `true` if this key is cryptographically weak (a low-order
+    /// Ed25519 torsion point that permits signature forgery under NEAR's
+    /// non-strict `env::ed25519_verify`).
+    pub fn is_weak(&self) -> bool {
+        match self {
+            Self::Ed25519Raw(key) => key.0.is_small_order(),
+            Self::Sep53(key) => key.0.is_small_order(),
+            Self::Passkey(_) | Self::Eip712(_) | Self::Eip191(_) => false,
+        }
+    }
+}
+
 impl std::fmt::Display for KeyId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

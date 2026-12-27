@@ -1,4 +1,4 @@
-use alloy::sol_types::{Eip712Domain, SolStruct};
+use alloy::sol_types::Eip712Domain;
 use near_sdk::{
     near,
     serde::{self, de::DeserializeOwned, Serialize},
@@ -53,14 +53,23 @@ impl<T: serde::Serialize> Key<Message<T>> for VerifyKey {
 }
 
 impl<T: serde::Serialize> Message<T> {
-    /// # Errors
-    ///
-    /// - If serialization of `T` to bytes fails.
+    /// Computes the EIP-712 signing hash directly over the borrowed raw JSON
+    /// envelope without cloning it into `solidity::Payload`.
     pub fn eip712_prehash(&self, domain: &Eip712Domain) -> alloy::primitives::FixedBytes<32> {
-        super::solidity::Payload {
-            payload: self.0.raw.clone(),
-        }
-        .eip712_signing_hash(domain)
+        // Equivalent to `solidity::Payload { payload: self.0.raw.clone() }.eip712_signing_hash(domain)`.
+        let mut struct_input = [0u8; 64];
+        struct_input[..32]
+            .copy_from_slice(alloy::primitives::keccak256(b"Payload(string payload)").as_slice());
+        struct_input[32..]
+            .copy_from_slice(alloy::primitives::keccak256(self.0.raw.as_bytes()).as_slice());
+        let struct_hash = alloy::primitives::keccak256(struct_input);
+
+        let mut digest_input = [0u8; 2 + 32 + 32];
+        digest_input[0] = 0x19;
+        digest_input[1] = 0x01;
+        digest_input[2..34].copy_from_slice(domain.hash_struct().as_slice());
+        digest_input[34..66].copy_from_slice(struct_hash.as_slice());
+        alloy::primitives::keccak256(digest_input)
     }
 
     /// # Errors
@@ -205,5 +214,32 @@ mod tests {
             WithRawString::from_parsed(Payload::new(parameters, mws.message.0.parsed.payload()));
 
         verify_key.verify_signature(mws).unwrap();
+    }
+
+    #[test]
+    fn eip712_prehash_matches_solidity_payload() {
+        use alloy::sol_types::SolStruct;
+
+        let msg = message();
+        let domain = Eip712Domain::from(msg.0.parsed.parameters());
+        let expected = super::super::solidity::Payload {
+            payload: msg.0.raw.clone(),
+        }
+        .eip712_signing_hash(&domain);
+        assert_eq!(msg.eip712_prehash(&domain), expected);
+
+        let full_msg = Message::from_parsed(Payload::new(
+            PayloadExecutionParameters::builder(NEAR_TESTNET_CHAIN_ID)
+                .zero()
+                .verifying_contract(AccountId::from_str("account_id").unwrap())
+                .build_salt(),
+            "x".repeat(4096),
+        ));
+        let full_domain = Eip712Domain::from(full_msg.0.parsed.parameters());
+        let full_expected = super::super::solidity::Payload {
+            payload: full_msg.0.raw.clone(),
+        }
+        .eip712_signing_hash(&full_domain);
+        assert_eq!(full_msg.eip712_prehash(&full_domain), full_expected);
     }
 }

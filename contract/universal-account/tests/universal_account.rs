@@ -244,11 +244,13 @@ async fn execute_advances_nonce(
     Ok(())
 }
 
-/// The `execute` init arg runs constructor transactions atomically with `new`.
-/// `Counter` asserts the transaction ran (verified in `setup`); `Empty` asserts
-/// an empty batch is a no-op. Either way, `new` must still install the controller
-/// key (not skip it because `execute` is `Some`), and the constructor batch must
-/// not consume the key's nonce.
+/// The `execute` init arg schedules constructor transactions asynchronously
+/// after `new` persists contract state and installs the initial controller key
+/// (non-atomic with `new`). `Counter` asserts the deferred transaction ran
+/// (verified in `setup`); `Empty` asserts an empty batch is a no-op. Either
+/// way, `new` must still install the controller key (not skip it because
+/// `execute` is `Some`), and the constructor batch must not consume the key's
+/// nonce.
 #[rstest]
 #[tokio::test]
 async fn execute_on_create_runs_constructor_transactions(
@@ -496,6 +498,297 @@ async fn removed_key_cannot_execute_transaction(
         0,
         "removed key payload must not execute"
     );
+
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn remove_absent_key_emits_no_key_removed_event(
+    #[future(awt)] harness: SandboxHarness,
+) -> Result<()> {
+    let sk1 = TestSigner::random_passkey();
+    let sk2 = TestSigner::random_ed25519_raw();
+    let absent = TestSigner::random_ed25519_raw();
+    let Setup { ua, .. } = setup(&harness, &sk1, ExecuteOnCreate::None).await?;
+    let network = &harness.network;
+
+    add_key(network, &ua, &sk2.id()).await?.assert_success();
+
+    let absent_outcome = remove_key(network, &ua, &absent.id()).await?;
+    absent_outcome.assert_success();
+    assert!(
+        !absent_outcome
+            .logs
+            .iter()
+            .any(|log| log.contains("key_removed")),
+        "removing an absent key must not emit key_removed, got logs: {:?}",
+        absent_outcome.logs,
+    );
+
+    let present_outcome = remove_key(network, &ua, &sk2.id()).await?;
+    present_outcome.assert_success();
+    assert!(
+        present_outcome
+            .logs
+            .iter()
+            .any(|log| log.contains("key_removed")),
+        "removing a present key must emit key_removed, got logs: {:?}",
+        present_outcome.logs,
+    );
+
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn failed_or_empty_execute_emits_no_nonce_execution_and_rejects_empty_before_auth(
+    #[future(awt)] harness: SandboxHarness,
+) -> Result<()> {
+    let sk = TestSigner::random_passkey();
+    let unregistered = TestSigner::random_ed25519_raw();
+    let Setup {
+        ua,
+        ft,
+        relayer,
+        relayer_signer,
+    } = setup(&harness, &sk, ExecuteOnCreate::None).await?;
+    let network = &harness.network;
+
+    let key_entry = get_key(network, &ua, &sk.id()).await?.unwrap();
+
+    // 1. Invalid execution parameters (skipped nonce) must not emit nonce_execution.
+    let mut skipped_nonce = key_entry.clone();
+    skipped_nonce.nonce = U64(2);
+    let invalid_outcome = execute_as(
+        network,
+        &ua,
+        &relayer,
+        relayer_signer.clone(),
+        signed_mint_execute_args(&sk, &ft, skipped_nonce, 100),
+    )
+    .await?;
+    assert!(!invalid_outcome.success);
+    assert!(
+        !invalid_outcome
+            .logs
+            .iter()
+            .any(|log| log.contains("nonce_execution")),
+        "failed execute must not emit nonce_execution, got logs: {:?}",
+        invalid_outcome.logs,
+    );
+
+    // 2. Empty transaction batch with an unregistered key must fail on the empty-batch
+    // check before key lookup / signature verification, and emit no nonce_execution.
+    let empty_payload = WithRawString::from_parsed(Payload::new(
+        key_entry.clone().next_nonce(),
+        Vec::<Transaction>::new().into_boxed_slice(),
+    ));
+    let empty_outcome = execute_as(
+        network,
+        &ua,
+        &relayer,
+        relayer_signer.clone(),
+        unregistered.execute_args(empty_payload),
+    )
+    .await?;
+    empty_outcome.assert_failure_contains("Transaction list is empty");
+    assert!(
+        !empty_outcome
+            .logs
+            .iter()
+            .any(|log| log.contains("nonce_execution")),
+        "empty execute must not emit nonce_execution, got logs: {:?}",
+        empty_outcome.logs,
+    );
+
+    // A later invalid action must not consume the nonce or emit its event.
+    let mut invalid = mint_action(100);
+    invalid.function_name.clear();
+    let payload = WithRawString::from_parsed(Payload::new(
+        key_entry.clone().next_nonce(),
+        vec![Transaction {
+            receiver_id: to_sdk(&ft),
+            actions: vec![mint_action(100).into(), invalid.into()].into(),
+        }]
+        .into_boxed_slice(),
+    ));
+    let rejected = execute_as(
+        network,
+        &ua,
+        &relayer,
+        relayer_signer.clone(),
+        sk.execute_args(payload),
+    )
+    .await?;
+    rejected.assert_failure_contains("Method name cannot be empty");
+    assert!(!rejected
+        .logs
+        .iter()
+        .any(|log| log.contains("nonce_execution")));
+
+    // The same nonce still works and emits nonce_execution.
+    let valid_outcome = execute_as(
+        network,
+        &ua,
+        &relayer,
+        relayer_signer,
+        signed_mint_execute_args(&sk, &ft, key_entry.next_nonce(), 100),
+    )
+    .await?;
+    valid_outcome.assert_success();
+    assert!(
+        valid_outcome
+            .logs
+            .iter()
+            .any(|log| log.contains("nonce_execution")),
+        "successful execute must emit nonce_execution, got logs: {:?}",
+        valid_outcome.logs,
+    );
+
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn rejects_weak_low_order_ed25519_and_sep53_keys(
+    #[future(awt)] harness: SandboxHarness,
+) -> Result<()> {
+    use templar_universal_account::{
+        authentication::ed25519::{raw, sep53},
+        KeyId,
+    };
+
+    let sk = TestSigner::random_passkey();
+    let Setup { ua, .. } = setup(&harness, &sk, ExecuteOnCreate::None).await?;
+    let network = &harness.network;
+
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let zero = [0u8; 32];
+    let mut non_canonical_identity = [0xffu8; 32];
+    non_canonical_identity[0] = 0xee;
+    non_canonical_identity[31] = 0x7f;
+
+    for weak_key in [
+        KeyId::Ed25519Raw(raw::VerifyKey(identity.into())),
+        KeyId::Ed25519Raw(raw::VerifyKey(zero.into())),
+        KeyId::Ed25519Raw(raw::VerifyKey(non_canonical_identity.into())),
+        KeyId::Sep53(sep53::VerifyKey(identity.into())),
+        KeyId::Sep53(sep53::VerifyKey(zero.into())),
+    ] {
+        add_key(network, &ua, &weak_key)
+            .await?
+            .assert_failure_contains("Weak low-order Ed25519 public key");
+        assert!(get_key(network, &ua, &weak_key).await?.is_none());
+    }
+
+    // `new` also calls `add_key` and must refuse weak initial controller keys.
+    let (fresh_ua, fresh_signer) = create_account(&harness, "weak-init").await?;
+    common::deploy_code(
+        network,
+        &fresh_ua,
+        fresh_signer.clone(),
+        templar_gateway_testing::wasm::universal_account()
+            .await
+            .to_vec(),
+    )
+    .await?;
+    common::call(
+        network,
+        &fresh_ua,
+        "new",
+        serde_json::json!({
+            "key": KeyId::Ed25519Raw(raw::VerifyKey(identity.into())),
+            "chain_id": U128(NEAR_TESTNET_CHAIN_ID),
+            "execute": null,
+        }),
+        NearToken::from_near(0),
+        Gas::from_tgas(30),
+        &fresh_ua,
+        fresh_signer,
+    )
+    .await?
+    .assert_failure_contains("Weak low-order Ed25519 public key");
+
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn execute_rejects_zero_allowance_add_access_key(
+    #[future(awt)] harness: SandboxHarness,
+) -> Result<()> {
+    let sk = TestSigner::random_ed25519_raw();
+    let Setup {
+        ua,
+        relayer,
+        relayer_signer,
+        ..
+    } = setup(&harness, &sk, ExecuteOnCreate::None).await?;
+    let network = &harness.network;
+
+    let key_entry = get_key(network, &ua, &sk.id()).await?.unwrap();
+    let make_args = |allowance_field: &str| -> Result<serde_json::Value> {
+        let raw_payload = format!(
+            r#"{{"version":"1","parameters":{},"payload":[{{"receiver_id":"{}","actions":[{{"AddAccessKey":{{"public_key":"ed25519:6E8sCci9badyRkXb3JoRpBj5p8C6Tw41ELDZoiihKEtp",{allowance_field}"receiver_id":"contract.near","function_names":"fn_1","nonce":1}}}}]}}]}}"#,
+            serde_json::to_string(&key_entry.clone().next_nonce())?,
+            ua,
+        );
+        Ok(match WithRawString::try_from(raw_payload.clone()) {
+            Ok(wrs) => serde_json::json!({ "args": sk.execute_args(wrs) }),
+            Err(_) => {
+                // Zero allowance is rejected by `Action`'s deserializer, so submit the raw
+                // wire envelope directly to prove the on-chain contract rejects it identically.
+                serde_json::json!({
+                    "args": {
+                        "Ed25519Raw": {
+                            "key": sk.id().to_string(),
+                            "message": raw_payload,
+                            "signature": "ed25519:4CrFbqgiHo3BUv2QoHX7XDcRJqZeVvJJ8fB4SCgpzqSBPwsEyNCFT3uEKbwudDp2tzjQy9xPAeud6iq2qU1Crfet",
+                        }
+                    }
+                })
+            }
+        })
+    };
+
+    // Explicit `"allowance":"0"` must fail deserialization without advancing nonce or logging.
+    let zero_outcome = common::call(
+        network,
+        &ua,
+        "execute",
+        make_args(r#""allowance":"0","#)?,
+        NearToken::from_near(0),
+        Gas::from_tgas(300),
+        &relayer,
+        relayer_signer.clone(),
+    )
+    .await?;
+    zero_outcome.assert_failure_contains("Failed to deserialize input from JSON");
+    assert!(
+        !zero_outcome
+            .logs
+            .iter()
+            .any(|log| log.contains("nonce_execution")),
+        "rejected zero-allowance execute must not emit nonce_execution",
+    );
+    assert_eq!(get_key(network, &ua, &sk.id()).await?.unwrap().nonce.0, 0);
+
+    // Control: the identical payload with `"allowance":"1"` deserializes, verifies, and executes.
+    let positive_outcome = common::call(
+        network,
+        &ua,
+        "execute",
+        make_args(r#""allowance":"1","#)?,
+        NearToken::from_near(0),
+        Gas::from_tgas(300),
+        &relayer,
+        relayer_signer,
+    )
+    .await?;
+    positive_outcome.assert_success();
+    assert_eq!(get_key(network, &ua, &sk.id()).await?.unwrap().nonce.0, 1);
 
     Ok(())
 }
